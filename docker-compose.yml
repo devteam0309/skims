@@ -1,3 +1,5 @@
+# LOCAL experiments only. Production runs on Lightsail without Docker — see DEPLOYMENT.md.
+# This stack uses its own empty MongoDB (the `environment:` MONGO_URI overrides backend/.env), not Atlas.
 version: '3.9'
 
 services:
@@ -6,7 +8,8 @@ services:
     container_name: skims-mongodb
     restart: unless-stopped
     ports:
-      - "27017:27017"
+      # Loopback only: this MongoDB has no authentication, so it must never be reachable from outside.
+      - "127.0.0.1:27017:27017"
     environment:
       MONGO_INITDB_DATABASE: skims
     volumes:

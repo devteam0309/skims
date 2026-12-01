@@ -2,7 +2,7 @@
  * Which build is the deployed API actually serving?
  *
  *   node scripts/check-deployed-build.js
- *   node scripts/check-deployed-build.js --url=https://skims.onrender.com
+ *   node scripts/check-deployed-build.js --url=https://api.skims-marinduque.com   # the server itself, skipping Netlify
  *   node scripts/check-deployed-build.js --quiet        # one line, for a cron or a pre-demo check
  *
  * Exit codes: 0 current · 1 stale · 2 unreachable. So this can gate something later.
@@ -14,11 +14,12 @@
  * produced a dead barangay filter, 404s on programme approval, and registrations silently landing
  * as the retired `public_user` role. All of it looked like application bugs, and none of it was.
  *
- * The cause recurs. Render's free tier has suspended roughly monthly, and **a suspended service does
- * not queue deploys** — pushes that land while it is down are dropped, not replayed. When the
- * allotment resets the service resumes its last built image and serves it indefinitely. Nothing
- * announces this: `/api/health` returns 200 the whole time, because the old build is perfectly
- * healthy. It is simply old.
+ * Then it was Render: a suspended free-tier service **does not queue deploys** — pushes that land
+ * while it is down are dropped, not replayed, and it resumes its last built image indefinitely.
+ * The backend now runs on AWS Lightsail (see DEPLOYMENT.md), where a merge reaches the server only
+ * through the CI deploy job or `sudo skims-deploy` by hand — so a merge can still land without
+ * being deployed. Nothing announces this: `/api/health` returns 200 the whole time, because the old
+ * build is perfectly healthy. It is simply old.
  *
  * So health checks cannot answer the question. Only behaviour can.
  *
@@ -80,14 +81,14 @@ const MARKERS = [
   },
 ];
 
-const BASE = (process.argv.find((a) => a.startsWith('--url=')) || '--url=https://skims.onrender.com')
+const BASE = (process.argv.find((a) => a.startsWith('--url=')) || '--url=https://skims-marinduque.com')
   .slice('--url='.length)
   .replace(/\/$/, '');
 const QUIET = process.argv.includes('--quiet');
 
 const TIMEOUT_MS = 30000;
 
-/** Render's free tier sleeps after ~15 minutes idle and takes ~50s to wake, so be patient once. */
+/** Generous timeout: a backend that has just restarted can be slow to answer its first request. */
 const request = async (base, method, path, body) => {
   const res = await fetch(`${base}${path}`, {
     method,
@@ -119,7 +120,7 @@ const run = async () => {
       process.exit(2);
     }
   } catch (err) {
-    // A suspended Render service serves an HTML "Service Suspended" page rather than refusing.
+    // DNS, TLS or the server itself is down — distinct from "up but old", which exits 1 below.
     console.error(`Could not reach ${BASE}: ${err.message}`);
     process.exit(2);
   }
@@ -159,9 +160,8 @@ const run = async () => {
   console.log(`⚠️  Deployed build is STALE. Newest confirmed: ${floor ? `${floor.date} (${floor.commit})` : 'none — older than every marker'}.`);
   console.log(`   Missing: ${missing.map((m) => `${m.what} (${m.date})`).join(', ')}`);
   if (!QUIET) {
-    console.log('\n   Render dashboard → the service → Manual Deploy → Deploy latest commit.');
-    console.log('   Then check Settings → Build & Deploy: Auto-Deploy = Yes, Branch = main, GitHub still authorised.');
-    console.log('   A suspension drops pushes silently; it does not queue them.\n');
+    console.log('\n   Re-run the "Deploy backend" job in GitHub Actions, or on the server: sudo skims-deploy');
+    console.log('   If that job says it skipped, the DEPLOY_* secrets are not set — see DEPLOYMENT.md.\n');
   }
   process.exit(1);
 };

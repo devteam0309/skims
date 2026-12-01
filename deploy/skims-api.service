@@ -1,0 +1,19 @@
+# systemd unit for the SKIMS API on the Lightsail server.
+# Install: sudo install -m 644 /opt/skims/deploy/skims-api.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now skims-api
+[Unit]
+Description=SKIMS API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=skims
+WorkingDirectory=/opt/skims/backend
+# Secrets live outside the repo, root-owned, mode 600. See DEPLOYMENT.md for the variables.
+EnvironmentFile=/etc/skims/backend.env
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
