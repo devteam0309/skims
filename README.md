@@ -1,6 +1,6 @@
 # SKIMS — Sangguniang Kabataan Integrated Program and Fund Management System
 
-A production-ready full-stack web platform for SK (Sangguniang Kabataan) officials in the municipalities of Boac, Sta. Cruz, Gasan, and Mogpog in Marinduque, Philippines.
+A production-ready full-stack web platform for SK (Sangguniang Kabataan) officials in the municipalities of Boac, Santa Cruz, Gasan, and Mogpog in Marinduque, Philippines.
 
 ## Tech Stack
 
@@ -14,12 +14,13 @@ A production-ready full-stack web platform for SK (Sangguniang Kabataan) officia
 | Auth | JWT + RBAC |
 | Storage | Multer (local) / Cloudinary (optional) |
 | Reports | PDFKit + ExcelJS |
-| DevOps | Docker + Nginx + GitHub Actions |
+| Hosting | Netlify (frontend) + AWS Lightsail with systemd and Caddy (API) — see [DEPLOYMENT.md](DEPLOYMENT.md) |
+| CI | GitHub Actions |
 
 ## Quick Start
 
 ### Prerequisites
-- Node.js 18+
+- Node.js 22 (LTS)
 - MongoDB 7.0+
 - npm or yarn
 
@@ -42,17 +43,15 @@ npm install
 npm run dev         # Start dev server on port 5173
 ```
 
-### 3. Docker (Production)
+### 3. Docker (local experiments only)
 
 ```bash
-# Copy and configure environment
-cp backend/.env.example backend/.env
-# Edit backend/.env
-
+cp backend/.env.example backend/.env   # then edit it
 docker compose up -d --build
 ```
 
-Access: http://localhost
+Access: http://localhost. This stack runs its own empty MongoDB, not Atlas. It is **not** how
+production runs — see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Demo Accounts
 

@@ -9,7 +9,7 @@
   publish = "dist"            # relative to base -> frontend/dist
 
 [build.environment]
-  NODE_VERSION = "20"
+  NODE_VERSION = "22"   # Node 20 reached end-of-life in April 2026
 
 # 1) API proxy — MUST come before the SPA fallback.
 #    The backend runs on AWS Lightsail behind Caddy (HTTPS). Keep ":splat" — without it every

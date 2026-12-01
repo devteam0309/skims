@@ -1,0 +1,5 @@
+# Caddy terminates HTTPS for the API and gets/renews the certificate itself.
+# Install: sudo install -m 644 /opt/skims/deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+api.skims-marinduque.com {
+	reverse_proxy localhost:5000
+}

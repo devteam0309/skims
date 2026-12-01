@@ -20,7 +20,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: backend/package-lock.json
       - name: Install dependencies
@@ -43,7 +43,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
@@ -53,6 +53,11 @@ jobs:
       # guarded the regressions it covers -- the empty-FormData expense payload, the age
       # calculation at its eligibility boundaries, and the password rule the sign-up form states.
       # Runs before the build so a broken expectation fails fast.
+      # The lint gate exists because an undefined component (<PageBtn>) once shipped and crashed the
+      # programmes page: vite build compiles it and the tests never rendered that branch.
+      - name: Lint
+        working-directory: ./frontend
+        run: npm run lint
       - name: Test
         working-directory: ./frontend
         run: npm test
@@ -60,23 +65,34 @@ jobs:
         working-directory: ./frontend
         run: npm run build
 
+  # Deploys the BACKEND to the Lightsail server; Netlify builds the frontend from main on its own.
+  #
+  # Runs only when the DEPLOY_* secrets exist, and otherwise skips green — so main is not red for a
+  # deploy nobody configured. The key is locked on the server to one forced command
+  # (`sudo /usr/local/bin/skims-deploy`), so this job cannot run anything else there, whatever
+  # `script` says. Setup: DEPLOYMENT.md, "Automatic deploys from CI".
+  #
+  # The job it replaces ran `docker compose up` (which starts its own unauthenticated MongoDB on
+  # 27017) and then the seeder, on every push to main. Do not bring that back.
   deploy:
-    name: Deploy to Production
+    name: Deploy backend
     runs-on: ubuntu-latest
     needs: [test-backend, test-frontend]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    concurrency:
+      group: deploy-backend
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Deploy to VPS
+      - name: Skip (deploy secrets not set)
+        if: env.DEPLOY_HOST == ''
+        run: echo "::notice::DEPLOY_HOST is not set, so the backend was not deployed. Run 'sudo skims-deploy' on the server, or see DEPLOYMENT.md to automate it."
+      - name: Deploy over SSH
+        if: env.DEPLOY_HOST != ''
         uses: appleboy/ssh-action@v1.0.0
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd /opt/skims
-            git pull origin main
-            docker compose down
-            docker compose up -d --build
-            docker compose exec -T backend node src/seeders/index.js || true
-            echo "Deployment complete!"
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: sudo /usr/local/bin/skims-deploy
