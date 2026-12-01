@@ -1,6 +1,6 @@
 # Netlify configuration for the SKIMS frontend (Vite/React SPA).
 # The frontend talks to the backend via a relative "/api" base (frontend/src/services/api.js),
-# so we PROXY "/api/*" to the Render backend. This keeps the browser same-origin with Netlify,
+# so we PROXY "/api/*" to the backend. This keeps the browser same-origin with Netlify,
 # which is what makes the SameSite=strict auth cookies work without any code changes.
 
 [build]
@@ -12,10 +12,11 @@
   NODE_VERSION = "20"
 
 # 1) API proxy — MUST come before the SPA fallback.
-#    >>> Replace the host below with your actual Render service URL after the backend is deployed. <<<
+#    The backend runs on AWS Lightsail behind Caddy (HTTPS). Keep ":splat" — without it every
+#    call collapses to the backend's "/" and returns 404 "Route / not found".
 [[redirects]]
   from = "/api/*"
-  to = "https://skims.onrender.com/api/:splat"
+  to = "https://api.skims-marinduque.com/api/:splat"
   status = 200
   force = true
 
