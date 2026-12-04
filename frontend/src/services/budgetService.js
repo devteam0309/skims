@@ -3,6 +3,11 @@ import api from './api';
 export const budgetService = {
   getAll: (params) => api.get('/budgets', { params }),
   getById: (id) => api.get(`/budgets/${id}`),
+  // A budget's own page: allocations by category with what is committed and spent, its programmes,
+  // and — for a municipal budget — every barangay's allocation (December 2026).
+  getBreakdown: (id) => api.get(`/budgets/${id}/breakdown`),
+  // The printable budget proposal, as a PDF to preview before saving or printing.
+  proposal: (id) => api.get(`/budgets/${id}/proposal`, { responseType: 'blob' }),
   create: (data) => api.post('/budgets', data),
   update: (id, data) => api.put(`/budgets/${id}`, data),
   submit: (id) => api.patch(`/budgets/${id}/submit`),

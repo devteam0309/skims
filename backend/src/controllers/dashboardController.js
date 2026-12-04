@@ -11,6 +11,10 @@ const { successResponse } = require('../utils/apiResponse');
 const { CROSS_MUNICIPALITY_READ } = require('../constants/roles');
 const { applyReadScope, objectIdOf } = require('../utils/scope');
 const { budgetTotalsStages } = require('../utils/budgetTotals');
+const {
+  parseFiscalYear, yearRange, andClause, programYearClause, documentYearClause,
+} = require('../utils/fiscalYear');
+const { completeDuePrograms } = require('../utils/programLifecycle');
 
 exports.getDashboard = asyncHandler(async (req, res) => {
   const { municipalityId, barangay } = req.query;
@@ -54,6 +58,24 @@ exports.getDashboard = asyncHandler(async (req, res) => {
   applyReadScope(budgetFilter, user, { strict: true, requestedBarangay: barangay });
   applyReadScope(liquidationFilter, user, { strict: true, ownerField: 'submittedBy', requestedBarangay: barangay });
 
+  /*
+   * One fiscal year at a time (December 2026 panel round), each collection by its own rule
+   * (utils/fiscalYear.js). The youth registry and the staff headcount are not year-bound and are
+   * counted whole — the panel kept the youth registry out of the fiscal-year filter.
+   */
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  const programFilter = { ...scopedFilter };
+  const documentFilter = { ...scopedFilter };
+  const expenseFilter = { ...financeFilter };
+  if (fiscalYear) {
+    andClause(programFilter, programYearClause(fiscalYear));
+    andClause(documentFilter, documentYearClause(fiscalYear));
+    budgetFilter.fiscalYear = fiscalYear;
+    expenseFilter.transactionDate = yearRange(fiscalYear);
+    liquidationFilter.program = { $in: await Program.distinct('_id', programYearClause(fiscalYear)) };
+  }
+  await completeDuePrograms();
+
   const [
     totalPrograms,
     programsByStatus,
@@ -68,9 +90,9 @@ exports.getDashboard = asyncHandler(async (req, res) => {
     unreadNotifications,
     monthlyExpenses,
   ] = await Promise.all([
-    Program.countDocuments({ ...scopedFilter, deletedAt: null }),
+    Program.countDocuments({ ...programFilter, deletedAt: null }),
     Program.aggregate([
-      { $match: { ...scopedFilter, deletedAt: null } },
+      { $match: { ...programFilter, deletedAt: null } },
       { $group: { _id: '$status', count: { $sum: 1 } } },
     ]),
     Budget.aggregate([
@@ -79,11 +101,11 @@ exports.getDashboard = asyncHandler(async (req, res) => {
     ]),
     // Spending means approved — and liquidated, which were approved first.
     Expense.aggregate([
-      { $match: { ...financeFilter, deletedAt: null, status: { $in: ['approved', 'liquidated'] } } },
+      { $match: { ...expenseFilter, deletedAt: null, status: { $in: ['approved', 'liquidated'] } } },
       { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
     ]),
     Liquidation.countDocuments({ ...liquidationFilter, status: { $in: ['draft', 'submitted', 'under_review', 'returned'] }, deletedAt: null }),
-    Document.countDocuments({ ...scopedFilter, deletedAt: null }),
+    Document.countDocuments({ ...documentFilter, deletedAt: null }),
     /*
      * Staff serve a municipality, not a barangay, so this is municipality-scoped rather than
      * barangay-scoped — but scoped it must be: it counted every active account in the province for
@@ -91,12 +113,12 @@ exports.getDashboard = asyncHandler(async (req, res) => {
      */
     User.countDocuments({ ...municipalityFilter, deletedAt: null, isActive: true }),
     YouthMember.countDocuments({ ...scopedFilter, deletedAt: null }),
-    Program.find({ ...scopedFilter, deletedAt: null })
+    Program.find({ ...programFilter, deletedAt: null })
       .populate('municipality', 'name')
       .sort({ createdAt: -1 })
       .limit(5)
       .select('title status budget completionRate createdAt'),
-    Expense.find({ ...financeFilter, deletedAt: null })
+    Expense.find({ ...expenseFilter, deletedAt: null })
       .populate('program', 'title')
       .sort({ createdAt: -1 })
       .limit(5)
@@ -108,7 +130,8 @@ exports.getDashboard = asyncHandler(async (req, res) => {
           ...financeFilter,
           deletedAt: null,
           status: { $in: ['approved', 'liquidated'] },
-          transactionDate: { $gte: new Date(new Date().getFullYear(), 0, 1) },
+          // The chosen fiscal year's months; without one, this year's — as before.
+          transactionDate: fiscalYear ? yearRange(fiscalYear) : { $gte: new Date(new Date().getFullYear(), 0, 1) },
         },
       },
       {

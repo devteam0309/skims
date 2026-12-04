@@ -12,6 +12,36 @@ exports.createNotification = async ({ recipient, type, title, message, link, pri
   }
 };
 
+/**
+ * Tell the people a decision on a barangay record concerns: whoever filed it, and the barangay's SK
+ * Chairperson (December 2026 panel round).
+ *
+ * Decisions used to reach the creator alone. In a barangay the treasurer records the money and the
+ * secretary drafts programmes, so the chairperson — who answers for the barangay's SK and is the one
+ * the panel watched — never learned that a budget, programme, expense or liquidation had been
+ * returned or rejected, or why. Each person is notified once even when they are both.
+ *
+ * Never throws: a notification must not decide the response to the decision it reports.
+ */
+exports.notifyCreatorAndChair = async ({ createdBy, barangay }, { type = 'system', title, message, link, priority = 'medium' }) => {
+  try {
+    const recipients = new Set();
+    const creatorId = createdBy?._id || createdBy;
+    if (creatorId) recipients.add(String(creatorId));
+    const barangayId = barangay?._id || barangay;
+    if (barangayId) {
+      const chair = await User.findOne({
+        role: 'sk_chairperson', barangay: barangayId, isActive: true, isApproved: true, deletedAt: null,
+      }).select('_id').lean();
+      if (chair) recipients.add(String(chair._id));
+    }
+    if (!recipients.size) return;
+    await Notification.createWithExpiry([...recipients].map((recipient) => ({ recipient, type, title, message, link, priority })));
+  } catch (error) {
+    logger.error(`Decision notification failed: ${error.message}`);
+  }
+};
+
 exports.sendDeadlineReminders = async () => {
   const threeDaysFromNow = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
   const today = new Date();

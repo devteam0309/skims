@@ -18,6 +18,12 @@ const { checkBarangay, barangayErrorMessage } = require('../utils/barangay');
 const Barangay = require('../models/Barangay');
 const { municipalBudgetAvailability, peso } = require('../utils/budgetTotals');
 const { withTransaction, sessionOpts, httpError } = require('../utils/transaction');
+const { parseFiscalYear, yearOf, andClause, programYearClause } = require('../utils/fiscalYear');
+const { completeDuePrograms, todayInManila, OPEN_STATUSES } = require('../utils/programLifecycle');
+const { storeFiles, sendFile, removeFile } = require('../services/fileStorage');
+const { storageRefOf } = require('../models/schemas/attachment');
+const { notifyCreatorAndChair } = require('../services/notificationService');
+const { PROGRAM_STATUSES } = Program;
 
 const MAX_LIMIT = 100;
 
@@ -67,6 +73,104 @@ const budgetLinkProblem = async (budgetRef, { municipality, barangay }) => {
   return null;
 };
 
+/** A budget's allocation for a programme category — matched on the normalised label, as stored. */
+const categoryAllocation = (budget, category) => {
+  const key = normalizeCategory(category || '');
+  if (!key) return null;
+  return (budget?.allocations || []).find((a) => !a.program && normalizeCategory(a.category || '') === key) || null;
+};
+
+/**
+ * The approved budget a programme is funded from, and its allocation for the programme's category
+ * (December 2026 panel round).
+ *
+ * The panel reversed the earlier "budget optional" rule: a fiscal year's budget, with its category
+ * allocations, is created and approved FIRST, and a programme is planned against it. So a programme
+ * is refused — with a message the form shows in a dialog — when there is no approved budget for its
+ * fiscal year at its own level, or when that budget allocates nothing to its category.
+ *
+ * The budget is found by (municipality, barangay, fiscal year) — the unique index allows one live
+ * budget per level and year — or taken from `budgetRef` when the client names it, which must then be
+ * the same budget. Returns `{ budget, allocation }` or `{ problem }`.
+ */
+const resolveFunding = async ({ budgetRef, fiscalYear, municipality, barangay, category }) => {
+  let budget = null;
+  if (budgetRef) {
+    const problem = await budgetLinkProblem(budgetRef, { municipality, barangay });
+    if (problem) return { problem };
+    budget = await Budget.findOne({ _id: budgetRef, deletedAt: null });
+    if (fiscalYear && budget.fiscalYear !== fiscalYear) {
+      return { problem: `The linked budget is for fiscal year ${budget.fiscalYear}, not ${fiscalYear}` };
+    }
+  } else {
+    if (!fiscalYear) return { problem: 'Choose the fiscal year whose budget funds this program' };
+    budget = await Budget.findOne({ municipality, barangay: barangay || null, fiscalYear, deletedAt: null });
+  }
+
+  const year = budget?.fiscalYear || fiscalYear;
+  if (!budget || budget.status !== 'approved') {
+    const brgy = barangay ? await Barangay.findById(barangay).select('name').lean() : null;
+    const level = brgy ? `Barangay ${brgy.name}'s` : 'the municipal';
+    const state = budget ? `is still ${budget.status === 'pending_approval' ? 'awaiting approval' : `a ${budget.status} budget`}` : 'has not been created';
+    return {
+      problem: `${level.charAt(0).toUpperCase()}${level.slice(1)} budget for fiscal year ${year} ${state}. A program can be created only after the budget for its fiscal year has been approved.`,
+    };
+  }
+
+  const allocation = categoryAllocation(budget, category);
+  if (!allocation) {
+    const pretty = String(category || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+    return {
+      problem: `The fiscal year ${year} budget has no allocation for "${pretty}". Choose a category the budget allocates money to, or have the budget revised to include this one.`,
+    };
+  }
+  return { budget, allocation };
+};
+
+/** Committed to approved programmes of one category against one budget, other than `exceptId`. */
+const committedInCategory = async (budgetId, category, exceptId, session) => {
+  const [row] = await Program.aggregate([
+    {
+      $match: {
+        budgetRef: budgetId, category: normalizeCategory(category), approvalStatus: 'approved',
+        deletedAt: null, ...(exceptId ? { _id: { $ne: exceptId } } : {}),
+      },
+    },
+    { $group: { _id: null, total: { $sum: '$committedAmount' } } },
+  ]).session(session || null);
+  return row?.total || 0;
+};
+
+/**
+ * Attachments a programme was created or updated with (the panel's "attachments" — not supporting
+ * documents). Private, like every upload; `documentTypes` optionally says what each one is.
+ */
+const storeProgramFiles = async (req) => {
+  const files = req.files || [];
+  if (!files.length) return [];
+  const types = [].concat(req.body.documentTypes || []);
+  const stored = await storeFiles(files, { folder: 'skims/programs' });
+  return stored.map((ref, i) => ({
+    ...ref,
+    documentType: types[i] ? normalizeCategory(String(types[i])) : undefined,
+    uploadedBy: req.user._id,
+  }));
+};
+
+/**
+ * A status that says the programme has not happened yet, on an approved programme whose
+ * implementation day is already over, would be undone by the next automatic completion
+ * (utils/programLifecycle.js). Refused with the way out instead.
+ */
+const reopenAfterImplementationProblem = (approvalStatus, status, implementationDate) => {
+  if (approvalStatus !== 'approved' || !OPEN_STATUSES.includes(status) || !implementationDate) return null;
+  if (new Date(implementationDate) >= todayInManila()) return null;
+  return 'Its implementation date has passed, so the program counts as completed. If the activity was moved, change the implementation date first.';
+};
+
+/** Youth read programmes to join them; the files attached for staff are not theirs to list. */
+const forViewer = (query, user) => (user?.role === 'youth' ? query.select('-attachments') : query);
+
 /**
  * Search terms also match barangay NAMES, so a municipal administrator can type "Agot" and see
  * Agot's programmes. Limited to barangays the caller could see anyway; the read scope applied after
@@ -81,9 +185,15 @@ const barangayIdsMatching = async (rx, user) => {
 
 exports.getPrograms = asyncHandler(async (req, res) => {
   const { status, approvalStatus, category, municipality, barangay, search, startDate, endDate, sort } = req.query;
+  await completeDuePrograms();
   const filter = { deletedAt: null };
 
-  if (status) filter.status = status;
+  // One status, or several comma-separated (the expense form asks for every status but cancelled).
+  if (typeof status === 'string' && status.includes(',')) {
+    filter.status = { $in: status.split(',').filter((v) => PROGRAM_STATUSES.includes(v)) };
+  } else if (status) {
+    filter.status = status;
+  }
   if (approvalStatus) filter.approvalStatus = approvalStatus;
   if (category) filter.category = normalizeCategory(category);
   /*
@@ -106,6 +216,8 @@ exports.getPrograms = asyncHandler(async (req, res) => {
     if (startDate) filter.startDate.$gte = new Date(startDate);
     if (endDate) filter.startDate.$lte = new Date(endDate);
   }
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  if (fiscalYear) andClause(filter, programYearClause(fiscalYear));
 
   /*
    * Municipality and barangay are both resolved from the account. A chairperson bound to Barangay A
@@ -118,10 +230,11 @@ exports.getPrograms = asyncHandler(async (req, res) => {
   applyReadScope(filter, req.user, { requestedBarangay: barangay });
 
   const { safePage, safeLimit, skip } = parsePagination(req.query, { maxLimit: MAX_LIMIT });
-  const populate = (q) => q
+  const populate = (q) => forViewer(q, req.user)
     .populate('municipality', 'name code')
     .populate('barangay', 'name')
-    .populate('createdBy', 'firstName lastName');
+    .populate('createdBy', 'firstName lastName')
+    .populate('budgetRef', 'title fiscalYear');
 
   /*
    * `?sort=barangay` orders by barangay NAME (municipality-wide programmes last), so a municipal
@@ -165,11 +278,14 @@ exports.getPrograms = asyncHandler(async (req, res) => {
  * same number of programmes the row promised. A barangay-bound officer gets their own row only.
  */
 exports.getProgramBarangaySummary = asyncHandler(async (req, res) => {
+  await completeDuePrograms();
   const filter = { deletedAt: null };
   if (CROSS_MUNICIPALITY_READ.includes(req.user.role) && req.query.municipality) {
     filter.municipality = objectIdOf(req.query.municipality) || { $in: [] };
   }
   applyReadScope(filter, req.user);
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  if (fiscalYear) andClause(filter, programYearClause(fiscalYear));
 
   const counts = await Program.aggregate([
     { $match: filter },
@@ -235,12 +351,14 @@ exports.getProgramBarangaySummary = asyncHandler(async (req, res) => {
 });
 
 exports.getProgram = asyncHandler(async (req, res) => {
-  const program = await Program.findById(req.params.id)
+  await completeDuePrograms();
+  const program = await forViewer(Program.findById(req.params.id), req.user)
     .populate('municipality', 'name code')
     .populate('barangay', 'name')
     .populate('createdBy', 'firstName lastName email')
     .populate('assignedOfficers', 'firstName lastName role email')
-    .populate('budgetRef', 'title fiscalYear status totalBudget remainingBalance');
+    .populate('budgetRef', 'title fiscalYear status totalBudget remainingBalance allocations barangay')
+    .populate('attachments.uploadedBy', 'firstName lastName');
 
   if (!program || program.deletedAt) return errorResponse(res, 404, 'Program not found');
 
@@ -263,7 +381,7 @@ exports.getProgram = asyncHandler(async (req, res) => {
 });
 
 exports.createProgram = asyncHandler(async (req, res) => {
-  const ALLOWED_CREATE_FIELDS = ['title', 'description', 'category', 'status', 'municipality', 'barangay', 'budget', 'budgetRef', 'startDate', 'endDate', 'implementationDate', 'targetParticipants', 'objectives', 'assignedOfficers', 'isPublic'];
+  const ALLOWED_CREATE_FIELDS = ['title', 'description', 'category', 'status', 'municipality', 'barangay', 'budget', 'budgetRef', 'fiscalYear', 'startDate', 'endDate', 'implementationDate', 'targetParticipants', 'objectives', 'assignedOfficers', 'isPublic'];
   /*
    * Blank values are dropped rather than stored. The form posts every field it owns, so a program
    * with no budget linked arrives as `budgetRef: ''` — which Mongoose cannot cast to an ObjectId.
@@ -312,10 +430,33 @@ exports.createProgram = asyncHandler(async (req, res) => {
     return errorResponse(res, 400, 'A completed programme needs the date it was actually implemented');
   }
 
-  const linkProblem = await budgetLinkProblem(programData.budgetRef, programData);
-  if (linkProblem) return errorResponse(res, 400, linkProblem);
+  // Funded from its fiscal year's approved budget, in a category that budget allocates to.
+  const funding = await resolveFunding({
+    budgetRef: programData.budgetRef,
+    // The form always names the year; an API client that does not is read as the year it starts —
+    // the same fallback the fiscal-year filters use for older programmes.
+    fiscalYear: parseFiscalYear(req.body.fiscalYear) || yearOf(programData.startDate),
+    municipality: programData.municipality,
+    barangay: programData.barangay,
+    category: programData.category,
+  });
+  if (funding.problem) return errorResponse(res, 400, funding.problem);
+  programData.budgetRef = funding.budget._id;
+  programData.fiscalYear = funding.budget.fiscalYear;
+  if ((Number(programData.budget) || 0) > funding.allocation.amount) {
+    return errorResponse(res, 400, `The program's budget (${peso(programData.budget)}) is more than the whole allocation for its category (${peso(funding.allocation.amount)})`);
+  }
+  if (programData.status === 'completed') programData.completedAt = new Date();
 
-  const program = await Program.create(programData);
+  const attachments = await storeProgramFiles(req);
+  programData.attachments = attachments;
+  let program;
+  try {
+    program = await Program.create(programData);
+  } catch (err) {
+    attachments.forEach(removeFile);
+    throw err;
+  }
 
   await Notification.create({
     recipient: req.user._id,
@@ -333,7 +474,11 @@ exports.updateProgram = asyncHandler(async (req, res) => {
   if (!program || program.deletedAt) return errorResponse(res, 404, 'Program not found');
   if (writeScopeViolation(program, req.user, PROGRAM_WRITE_SCOPE)) return errorResponse(res, 403, 'Not authorized to update this program');
 
-  const ALLOWED_UPDATE_FIELDS = ['title', 'description', 'objectives', 'category', 'status', 'barangay', 'budget', 'budgetRef', 'startDate', 'endDate', 'implementationDate', 'targetParticipants', 'actualParticipants', 'assignedOfficers', 'milestones', 'accomplishmentReport', 'isPublic', 'tags', 'location', 'attachments'];
+  /*
+   * `attachments` is no longer writable here: it took a raw list of `{ fileName, fileUrl }`, so a
+   * request could store any URL as a programme's file. Files go through the attachment routes.
+   */
+  const ALLOWED_UPDATE_FIELDS = ['title', 'description', 'objectives', 'category', 'status', 'barangay', 'budget', 'budgetRef', 'fiscalYear', 'startDate', 'endDate', 'implementationDate', 'targetParticipants', 'actualParticipants', 'assignedOfficers', 'milestones', 'accomplishmentReport', 'isPublic', 'tags', 'location'];
   /*
    * Same CastError as on create, plus the ability to clear a field. The form submits its whole
    * shape, so unlinking a budget arrives as `budgetRef: ''`: sent to $set it fails the entire
@@ -341,6 +486,9 @@ exports.updateProgram = asyncHandler(async (req, res) => {
    * so a field can be emptied rather than only ever overwritten.
    */
   const { set: updates, unset: cleared } = pickWritable(Program, req.body, ALLOWED_UPDATE_FIELDS);
+  // A programme's funding can be changed, never removed: the edit form posts `budgetRef: ''` for an
+  // older programme that never had one, which must not read as "unlink it".
+  ['budgetRef', 'fiscalYear'].forEach((k) => { const i = cleared.indexOf(k); if (i !== -1) cleared.splice(i, 1); });
 
   if (updates.category) updates.category = normalizeCategory(updates.category);
 
@@ -378,15 +526,45 @@ exports.updateProgram = asyncHandler(async (req, res) => {
     return errorResponse(res, 400, 'A completed programme needs the date it was actually implemented');
   }
 
-  // Validated only when the link changes: programmes linked before per-barangay budgets existed keep
-  // the municipal budget they were approved against, and an unrelated edit must not be refused for it.
-  if (updates.budgetRef && idOf(updates.budgetRef) !== idOf(program.budgetRef)) {
-    const linkProblem = await budgetLinkProblem(updates.budgetRef, {
+  const reopened = updates.status && updates.status !== program.status
+    && reopenAfterImplementationProblem(program.approvalStatus, updates.status, implementation);
+  if (reopened) return errorResponse(res, 400, reopened);
+  if (nextStatus === 'completed' && program.status !== 'completed') {
+    updates.completedAt = new Date();
+    updates.autoCompleted = false;
+  }
+
+  /*
+   * Funding is re-checked only when something it depends on changes — category, budget, fiscal year
+   * or barangay — so an older programme with no budget can still have its title or dates corrected.
+   * On an approved programme those are fixed: its money is already committed against that budget and
+   * category, and moving it would leave the commitment behind.
+   */
+  const nextBarangay = Object.prototype.hasOwnProperty.call(updates, 'barangay') ? updates.barangay
+    : (cleared.includes('barangay') ? null : program.barangay);
+  const requestedYear = parseFiscalYear(req.body.fiscalYear);
+  // Compared in normalised form: an older programme stored "Education" before categories were
+  // normalised, and re-saving it unchanged must not read as a change of category.
+  const fundingChanged = (updates.category && updates.category !== normalizeCategory(program.category || ''))
+    || (updates.budgetRef && idOf(updates.budgetRef) !== idOf(program.budgetRef))
+    || (requestedYear && requestedYear !== program.fiscalYear)
+    || idOf(nextBarangay) !== idOf(program.barangay);
+  delete updates.fiscalYear;
+  if (fundingChanged) {
+    if (program.approvalStatus === 'approved') {
+      return errorResponse(res, 400, 'An approved program\'s category, budget, fiscal year and barangay cannot change — its money is already committed. Ask for it to be rejected and resubmitted instead.');
+    }
+    const keepsBudget = !updates.budgetRef && !requestedYear && idOf(nextBarangay) === idOf(program.barangay);
+    const funding = await resolveFunding({
+      budgetRef: updates.budgetRef || (keepsBudget ? program.budgetRef : null),
+      fiscalYear: requestedYear || program.fiscalYear || yearOf(start),
       municipality: program.municipality,
-      barangay: Object.prototype.hasOwnProperty.call(updates, 'barangay') ? updates.barangay
-        : (cleared.includes('barangay') ? null : program.barangay),
+      barangay: nextBarangay,
+      category: updates.category || program.category,
     });
-    if (linkProblem) return errorResponse(res, 400, linkProblem);
+    if (funding.problem) return errorResponse(res, 400, funding.problem);
+    updates.budgetRef = funding.budget._id;
+    updates.fiscalYear = funding.budget.fiscalYear;
   }
 
   const updated = await Program.findByIdAndUpdate(req.params.id, toMutation({ set: updates, unset: cleared }), { new: true, runValidators: true });
@@ -471,6 +649,15 @@ exports.approveProgram = asyncHandler(async (req, res) => {
         if (budget.status !== 'approved') throw httpError(400, 'The linked budget is not approved yet');
         const available = await committableBalance(budget, session);
         if (amount > available) throw httpError(400, `Only ${peso(Math.max(0, available))} is uncommitted in the linked budget`);
+        // And within its category's allocation — the "allotted budget for that category" the panel
+        // asked programmes to be measured against. Budgets without category allocations skip this.
+        const allocation = categoryAllocation(budget, program.category);
+        if (allocation) {
+          const committed = await committedInCategory(budget._id, program.category, program._id, session);
+          if (committed + amount > allocation.amount) {
+            throw httpError(400, `Only ${peso(Math.max(0, allocation.amount - committed))} of the ${program.category.replace(/_/g, ' ')} allocation is uncommitted`);
+          }
+        }
       }
 
       const claimed = await Program.findOneAndUpdate(
@@ -503,13 +690,12 @@ exports.approveProgram = asyncHandler(async (req, res) => {
     municipality: program.municipality, ipAddress: req.ip,
   });
 
-  Notification.create({
-    recipient: program.createdBy,
-    type: 'system',
+  await notifyCreatorAndChair(program, {
+    type: 'approval_granted',
     title: 'Program Approved',
     message: `Program "${program.title}" has been approved.`,
     link: `/programs/${program._id}`,
-  }).catch(() => {});
+  });
 
   successResponse(res, 200, 'Program approved', approved);
 });
@@ -532,13 +718,13 @@ exports.rejectProgram = asyncHandler(async (req, res) => {
     details: { reason: req.body.reason }, municipality: program.municipality, ipAddress: req.ip,
   });
 
-  Notification.create({
-    recipient: program.createdBy,
-    type: 'system',
+  await notifyCreatorAndChair(program, {
+    type: 'approval_rejected',
     title: 'Program Rejected',
-    message: `Program "${program.title}" was rejected${req.body.reason ? `: ${req.body.reason}` : ''}.`,
+    message: `Program "${program.title}" was rejected: ${req.body.reason}`,
     link: `/programs/${program._id}`,
-  }).catch(() => {});
+    priority: 'high',
+  });
 
   successResponse(res, 200, 'Program rejected', rejected);
 });
@@ -757,7 +943,12 @@ exports.updateProgramStatus = asyncHandler(async (req, res) => {
   if (status === 'completed' && program.status !== 'completed' && !program.implementationDate) {
     return errorResponse(res, 400, 'Record the date the programme was actually implemented before marking it completed');
   }
-  const updated = await Program.findByIdAndUpdate(req.params.id, { status }, { new: true });
+  const reopened = status !== program.status && reopenAfterImplementationProblem(program.approvalStatus, status, program.implementationDate);
+  if (reopened) return errorResponse(res, 400, reopened);
+  const change = status === 'completed' && program.status !== 'completed'
+    ? { status, completedAt: new Date(), autoCompleted: false }
+    : { status };
+  const updated = await Program.findByIdAndUpdate(req.params.id, change, { new: true });
 
   // Notify the program creator and assigned officers of the status change
   const recipients = [program.createdBy, ...(program.assignedOfficers || [])].filter(Boolean);
@@ -800,14 +991,95 @@ exports.updateMilestone = asyncHandler(async (req, res) => {
   successResponse(res, 200, 'Milestone updated', program);
 });
 
+/* ------------------------------------------------------------------------------------------- *
+ * Attachments (December 2026 panel round)
+ *
+ * Files attached to a programme are private like every other upload: listed on the programme,
+ * fetched only through the route below after the same read checks as the programme itself, and
+ * added or removed only by someone who may edit it.
+ * ------------------------------------------------------------------------------------------- */
+
+const MAX_PROGRAM_ATTACHMENTS = 20;
+
+const programReadProblem = (program, user) => {
+  if (CROSS_MUNICIPALITY_READ.includes(user.role)) return null;
+  if (idOf(program.municipality) !== idOf(user.municipality)) return 'Not authorized to view this program';
+  const ownBarangay = barangayScopeOf(user);
+  if (ownBarangay && program.barangay && idOf(program.barangay) !== ownBarangay) return 'Not authorized to view this program';
+  return null;
+};
+
+exports.addProgramAttachments = asyncHandler(async (req, res) => {
+  if (!(req.files?.length > 0)) return errorResponse(res, 400, 'Choose at least one file to attach');
+  const program = await Program.findOne({ _id: req.params.id, deletedAt: null });
+  if (!program) return errorResponse(res, 404, 'Program not found');
+  if (writeScopeViolation(program, req.user, PROGRAM_WRITE_SCOPE)) return errorResponse(res, 403, 'Not authorized to update this program');
+  if ((program.attachments?.length || 0) + req.files.length > MAX_PROGRAM_ATTACHMENTS) {
+    return errorResponse(res, 400, `A program can carry at most ${MAX_PROGRAM_ATTACHMENTS} attachments`);
+  }
+
+  const stored = await storeProgramFiles(req);
+  const updated = await Program.findOneAndUpdate(
+    { _id: program._id, deletedAt: null },
+    { $push: { attachments: { $each: stored } } },
+    { new: true }
+  ).populate('attachments.uploadedBy', 'firstName lastName');
+  if (!updated) {
+    stored.forEach(removeFile);
+    return errorResponse(res, 404, 'Program not found');
+  }
+  await AuditLog.create({
+    user: req.user._id, action: 'UPLOAD', resource: 'program', resourceId: program._id,
+    details: { attachmentsAdded: stored.length }, municipality: program.municipality, ipAddress: req.ip,
+  });
+  successResponse(res, 200, 'Attachments added', updated);
+});
+
+/** Open one attachment — `?inline=1` to preview it, otherwise as a download. */
+exports.serveProgramAttachment = asyncHandler(async (req, res) => {
+  const program = await Program.findOne({ _id: req.params.id, deletedAt: null }).select('municipality barangay attachments');
+  if (!program) return errorResponse(res, 404, 'Program not found');
+  const denied = programReadProblem(program, req.user);
+  if (denied) return errorResponse(res, 403, denied);
+  const attachment = program.attachments.id(req.params.attachmentId);
+  if (!attachment) return errorResponse(res, 404, 'Attachment not found');
+  const inline = req.query.inline === '1' || req.query.inline === 'true';
+  return sendFile(res, storageRefOf(attachment), { disposition: inline ? 'inline' : 'attachment' });
+});
+
+exports.removeProgramAttachment = asyncHandler(async (req, res) => {
+  const program = await Program.findOne({ _id: req.params.id, deletedAt: null });
+  if (!program) return errorResponse(res, 404, 'Program not found');
+  if (writeScopeViolation(program, req.user, PROGRAM_WRITE_SCOPE)) return errorResponse(res, 403, 'Not authorized to update this program');
+  const attachment = program.attachments.id(req.params.attachmentId);
+  if (!attachment) return errorResponse(res, 404, 'Attachment not found');
+
+  const updated = await Program.findOneAndUpdate(
+    { _id: program._id, 'attachments._id': attachment._id },
+    { $pull: { attachments: { _id: attachment._id } } },
+    { new: true }
+  ).populate('attachments.uploadedBy', 'firstName lastName');
+  if (!updated) return errorResponse(res, 404, 'Attachment not found');
+  removeFile(storageRefOf(attachment));
+  await AuditLog.create({
+    user: req.user._id, action: 'DELETE', resource: 'program', resourceId: program._id,
+    details: { attachmentRemoved: attachment.originalName || attachment.fileName }, municipality: program.municipality, ipAddress: req.ip,
+  });
+  successResponse(res, 200, 'Attachment removed', updated);
+});
+
 exports.getProgramStats = asyncHandler(async (req, res) => {
+  await completeDuePrograms();
   const filter = { deletedAt: null };
   // Scoped exactly like the list it sits above, or the headline counts describe a different set of
-  // programmes than the rows underneath them.
+  // programmes than the rows underneath them. An ObjectId, not the query string: this is an
+  // aggregation, which does not cast, so a string here matched no programme at all.
   if (CROSS_MUNICIPALITY_READ.includes(req.user.role) && req.query.municipality) {
-    filter.municipality = req.query.municipality;
+    filter.municipality = objectIdOf(req.query.municipality) || { $in: [] };
   }
   applyReadScope(filter, req.user, { requestedBarangay: req.query.barangay });
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  if (fiscalYear) andClause(filter, programYearClause(fiscalYear));
 
   const stats = await Program.aggregate([
     { $match: filter },

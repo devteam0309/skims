@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -9,9 +9,13 @@ import { programService } from '../../services/programService';
 import { municipalityService } from '../../services/documentService';
 import { budgetService } from '../../services/budgetService';
 import ComboInput from '../../components/shared/ComboInput';
-import { PROGRAM_CATEGORIES } from '../../utils/constants';
+import { ProofPicker } from '../../components/shared/Attachments';
+import { PROGRAM_CATEGORIES, BARANGAY_BOUND_ROLES } from '../../utils/constants';
 import { toast } from '../../components/ui/toaster';
 import { confirm } from '../../utils/confirm';
+import { formatCurrency } from '../../utils/formatters';
+import { toFormData } from '../../utils/formData';
+import { currentFiscalYear, allocationFor, normalizeLabel } from '../../utils/fiscalYear';
 import { Field, RequiredNote, control } from '../../components/shared/FormField';
 import useAuthStore from '../../store/authStore';
 
@@ -19,14 +23,42 @@ import useAuthStore from '../../store/authStore';
 // programController.createProgram, which forces the municipality for everyone else.
 const CROSS_MUNICIPALITY_ROLES = ['super_admin', 'provincial_admin'];
 
+/** What a programme's attachments usually are; any other kind can be typed. */
+export const ATTACHMENT_TYPES = [
+  { value: 'activity_proposal', label: 'Activity proposal' },
+  { value: 'letter', label: 'Letter or request' },
+  { value: 'resolution', label: 'Resolution' },
+  { value: 'program_design', label: 'Program design' },
+  { value: 'photo', label: 'Photo' },
+];
+
+const prettify = (v) => String(v || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+
+/**
+ * Why a programme cannot be created against this budget and category yet, or null when it can.
+ * The same rule the server applies (programController `resolveFunding`), so the form can say so in a
+ * dialog before anything is sent.
+ */
+export const fundingProblem = ({ budget, fiscalYear, category, level }) => {
+  if (!budget) {
+    return `There is no fiscal year ${fiscalYear} budget for ${level} yet. Programs are planned against the year's approved budget, so it has to be created and approved first.`;
+  }
+  if (budget.status !== 'approved') {
+    return `The fiscal year ${fiscalYear} budget for ${level} is ${budget.status === 'pending_approval' ? 'still awaiting approval' : `a ${budget.status} budget`}. A program can be created only after the budget is approved.`;
+  }
+  if (category && !allocationFor(budget, category)) {
+    return `The fiscal year ${fiscalYear} budget has no allocation for "${prettify(normalizeLabel(category))}". Choose a category the budget allocates money to.`;
+  }
+  return null;
+};
+
 const schema = z.object({
   title: z.string().min(5, 'Title must be at least 5 characters'),
   description: z.string().min(20, 'Description must be at least 20 characters'),
   category: z.string().min(1, 'Category is required'),
   /*
-   * Optional. A program may legitimately be planned and submitted for approval before any money
-   * has been allocated to it, and requiring an amount here blocked exactly that — the panel asked
-   * that an absent budget not stand in the way of approval.
+   * The programme's own amount, still optional. What is required since December 2026 is the budget
+   * it is funded FROM: the fiscal year's approved budget, which is found for the user below.
    */
   budget: z.coerce.number().min(0, 'Budget cannot be negative'),
   startDate: z.string().min(1, 'Start date is required'),
@@ -36,7 +68,6 @@ const schema = z.object({
   implementationDate: z.string().optional(),
   targetParticipants: z.coerce.number().min(1, 'Target participants required'),
   municipality: z.string().optional(),
-  budgetRef: z.string().optional(),
   isPublic: z.boolean().optional(),
 }).refine((d) => !d.startDate || !d.endDate || new Date(d.endDate) > new Date(d.startDate), {
   message: 'End date must be after start date',
@@ -52,7 +83,10 @@ export default function ProgramCreate() {
   const { user } = useAuthStore();
   const isCrossMunicipality = CROSS_MUNICIPALITY_ROLES.includes(user?.role);
   const [objectives, setObjectives] = useState(['']);
+  const [files, setFiles] = useState([]);
+  const [fiscalYear, setFiscalYear] = useState(currentFiscalYear());
   const objectiveRefs = useRef([]);
+  const isBound = BARANGAY_BOUND_ROLES.includes(user?.role) && Boolean(user?.barangay);
 
   const { data: munData } = useQuery({
     queryKey: ['municipalities'],
@@ -60,29 +94,77 @@ export default function ProgramCreate() {
     enabled: isCrossMunicipality,
   });
 
-  const { data: budgetsData } = useQuery({
-    queryKey: ['budgets-approved-for-program'],
-    queryFn: () => budgetService.getAll({ status: 'approved', limit: 100 }).then((r) => r.data.data),
-  });
-
-  const { register, handleSubmit, setFocus, formState: { errors } } = useForm({
+  const { register, handleSubmit, setFocus, watch, formState: { errors } } = useForm({
     resolver: zodResolver(schema),
     defaultValues: { isPublic: true },
   });
+  const category = watch('category');
+  const chosenMunicipality = watch('municipality');
+
+  /*
+   * The budget this programme is funded from (December 2026 panel round): the chosen fiscal year's
+   * budget at the programme's own level — a barangay officer's barangay allocation, otherwise the
+   * municipal budget. One per level and year, so there is nothing to pick; it is shown, not chosen.
+   */
+  const level = isBound ? `Barangay ${user.barangay?.name || ''}` : 'the municipality';
+  const scopeReady = !isCrossMunicipality || Boolean(chosenMunicipality);
+  const { data: budget, isFetched: budgetFetched } = useQuery({
+    queryKey: ['program-funding-budget', fiscalYear, isBound ? 'barangay' : 'municipal', chosenMunicipality || ''],
+    queryFn: () => budgetService.getAll({
+      fiscalYear,
+      limit: 5,
+      ...(isBound ? {} : { level: 'municipal' }),
+      ...(isCrossMunicipality ? { municipality: chosenMunicipality } : {}),
+    }).then((r) => r.data.data?.[0] || null),
+    enabled: scopeReady,
+  });
+  // What approved programmes have already committed from each category, for "available".
+  const { data: breakdown } = useQuery({
+    queryKey: ['budget-breakdown', budget?._id],
+    queryFn: () => budgetService.getBreakdown(budget._id).then((r) => r.data.data),
+    enabled: budget?.status === 'approved',
+  });
+
+  // This year and next. Past years are not offered: the panel asked that last year's budget stop
+  // appearing once a new year is in use.
+  const yearChoices = useMemo(() => {
+    const now = currentFiscalYear();
+    return [now, now + 1];
+  }, []);
+
+  const allocation = allocationFor(budget, category);
+  const allocationRow = breakdown?.categories?.find((c) => allocation && c._id === allocation._id);
+  const available = allocation ? allocation.amount - (allocationRow?.committed || 0) : 0;
+  const problem = scopeReady && budgetFetched ? fundingProblem({ budget, fiscalYear, category, level }) : null;
+  const allocatedCategories = (budget?.allocations || []).filter((a) => !a.program).map((a) => prettify(a.category));
+
+  const blocked = (text) => confirm.notice({ title: 'This program cannot be created yet', text, icon: 'warning' });
 
   const mutation = useMutation({
-    mutationFn: (data) => programService.create(data),
+    mutationFn: (values) => {
+      const body = toFormData(values);
+      files.forEach(({ file, type }) => {
+        body.append('attachments', file);
+        body.append('documentTypes', type || 'attachment');
+      });
+      return programService.create(body);
+    },
     onSuccess: () => {
       toast.success('Program created successfully!');
-      queryClient.invalidateQueries(['programs']);
+      queryClient.invalidateQueries({ queryKey: ['programs'] });
       navigate('/programs');
     },
-    onError: (err) => toast.error(err.message || 'Failed to create program'),
+    // The server applies the same funding rule; its answer is shown the same way.
+    onError: (err) => (err.status === 400 ? blocked(err.message) : toast.error(err.message || 'Failed to create program')),
   });
 
   const onSubmit = async (data) => {
+    if (!scopeReady) return blocked('Choose the municipality the program belongs to first.');
+    const reason = fundingProblem({ budget, fiscalYear, category: data.category, level });
+    if (reason) return blocked(reason);
     const result = await confirm.create({ title: 'Create Program?', text: 'You are about to create a new SK program.' });
-    if (result.isConfirmed) mutation.mutate({ ...data, objectives: objectives.filter(Boolean) });
+    if (result.isConfirmed) mutation.mutate({ ...data, fiscalYear, objectives: objectives.filter(Boolean) });
+    return undefined;
   };
 
   /*
@@ -178,20 +260,43 @@ export default function ProgramCreate() {
               </Field>
             </div>
 
-            <Field
-              id="budgetRef"
-              label="Linked Budget"
-              optional
-              error={errors.budgetRef}
-              hint="Link this program to an approved budget to enable allocation tracking."
-            >
-              <select {...register('budgetRef')} className={control}>
-                <option value="">No budget linked</option>
-                {/* A barangay programme is funded from its barangay's allocation and a municipal one
-                    from the municipal budget; the level is shown so the right one is picked. */}
-                {(budgetsData || []).map((b) => <option key={b._id} value={b._id}>{b.title} — FY {b.fiscalYear} · {b.barangay?.name ? `Barangay ${b.barangay.name}` : 'Municipal'}</option>)}
-              </select>
-            </Field>
+            {/*
+              * Funding (December 2026 panel round). Not optional, and not a list to pick from: the
+              * fiscal year decides the budget, and the category decides the allotment shown beside it.
+              */}
+            <div className="grid gap-4 sm:grid-cols-3">
+              <Field id="fiscalYear" label="Fiscal Year" required hint="The year whose budget funds it.">
+                <select value={fiscalYear} onChange={(e) => setFiscalYear(Number(e.target.value))} className={control}>
+                  {yearChoices.map((y) => <option key={y} value={y}>FY {y}</option>)}
+                </select>
+              </Field>
+              <div className="sm:col-span-2">
+                <p className="form-label">Linked Budget <span aria-hidden="true" className="text-red-600">*</span></p>
+                <div
+                  aria-live="polite"
+                  data-testid="program-funding"
+                  className={`mt-1 rounded-xl border p-3 text-sm ${problem
+                    ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200'
+                    : 'border-gray-200 bg-gray-50 text-gray-800 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100'}`}
+                >
+                  {!scopeReady && 'Choose the municipality first.'}
+                  {scopeReady && !budgetFetched && 'Looking for the year\'s budget…'}
+                  {scopeReady && budgetFetched && budget && (
+                    <p className="font-medium">{budget.title} <span className="font-normal text-gray-500 dark:text-gray-400">— FY {budget.fiscalYear} · {isBound ? level : 'Municipal budget'}</span></p>
+                  )}
+                  {scopeReady && budgetFetched && allocation && budget?.status === 'approved' && (
+                    <p className="mt-1">
+                      Allotted for {prettify(allocation.category)}: <strong className="numeric">{formatCurrency(allocation.amount)}</strong>
+                      {allocationRow && <> · available <strong className="numeric">{formatCurrency(available)}</strong></>}
+                    </p>
+                  )}
+                  {scopeReady && budgetFetched && !category && budget?.status === 'approved' && (
+                    <p className="mt-1 meta-text">Choose a category to see its allotment. This budget allocates to: {allocatedCategories.join(', ') || 'no category yet'}.</p>
+                  )}
+                  {problem && <p className="mt-1">{problem}</p>}
+                </div>
+              </div>
+            </div>
 
             <fieldset>
               <legend className="form-label">Program Objectives</legend>
@@ -276,7 +381,7 @@ export default function ProgramCreate() {
               label="Budget (₱)"
               optional
               error={errors.budget}
-              hint="Leave at 0 if no budget has been allocated yet — the program can still be submitted and approved."
+              hint={allocation ? `What this program will use from the ${prettify(allocation.category)} allotment (${formatCurrency(available)} available).` : 'What this program will use from its category\'s allotment.'}
             >
               <input {...register('budget')} type="number" min="0" step="0.01" placeholder="0.00" className={`${control} numeric`} />
             </Field>
@@ -300,6 +405,16 @@ export default function ProgramCreate() {
                   not stated anywhere, on a control that defaults to on. */}
               <p className="field-hint">Visible to the public without signing in.</p>
             </div>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-gray-200 bg-white p-6 dark:border-gray-700 dark:bg-gray-800">
+          <h2 className="border-b border-gray-200 pb-3 text-sm font-semibold text-gray-900 dark:border-gray-700 dark:text-white">
+            Attachments <span className="font-normal text-gray-500">(optional)</span>
+          </h2>
+          <p className="field-hint mt-3">A proposal, letter, resolution or anything else that goes with the program. More can be added later.</p>
+          <div className="mt-3">
+            <ProofPicker id="program-attachments" value={files} onChange={setFiles} typeOptions={ATTACHMENT_TYPES} onReject={(m) => toast.error(m)} />
           </div>
         </section>
 

@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { Download, FileWarning } from 'lucide-react';
 import Modal from './Modal';
 import { LoadingSpinner } from './LoadingSpinner';
+import { DocxPreview, XlsxPreview } from './OfficePreview';
+import { readWorkbook } from '../../utils/officePreview';
 
 /**
  * Save a Blob under a filename. Anchors must be in the document before being clicked — a detached one
@@ -18,8 +20,30 @@ export const saveBlob = (blob, filename) => {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 };
 
-const isPdf = (type) => /pdf/i.test(type || '');
-const isImage = (type) => /^image\//i.test(type || '');
+/** A Blob's bytes. `Blob.arrayBuffer()` is missing from some older browsers (and jsdom). */
+const bytesOf = (blob) => (typeof blob.arrayBuffer === 'function'
+  ? blob.arrayBuffer()
+  : new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  }));
+
+/**
+ * What kind of preview a file gets. The type recorded at upload decides, with the extension as a
+ * fallback for older records stored without one.
+ */
+export const previewKind = (type = '', name = '') => {
+  const t = String(type || '').toLowerCase();
+  const n = String(name || '').toLowerCase();
+  if (t.includes('pdf') || n.endsWith('.pdf')) return 'pdf';
+  if (t.startsWith('image/') || /\.(png|jpe?g|gif)$/.test(n)) return 'image';
+  if (t.includes('wordprocessingml') || n.endsWith('.docx')) return 'docx';
+  if (t.includes('spreadsheetml') || n.endsWith('.xlsx')) return 'xlsx';
+  if (t.includes('msword') || t.includes('ms-excel') || /\.(doc|xls)$/.test(n)) return 'legacy';
+  return 'other';
+};
 
 /**
  * View a stored file inside the app, then download it if wanted.
@@ -32,19 +56,36 @@ const isImage = (type) => /^image\//i.test(type || '');
  * `file` is `{ name, type }` while open, null while closed.
  */
 export default function FilePreview({ file, load, onClose }) {
-  const [state, setState] = useState({ url: null, blob: null, error: null, loading: false });
+  const [state, setState] = useState({ url: null, blob: null, error: null, loading: false, office: null });
 
   useEffect(() => {
     if (!file) return undefined;
     let cancelled = false;
     let objectUrl = null;
-    setState({ url: null, blob: null, error: null, loading: true });
+    setState({ url: null, blob: null, error: null, loading: true, office: null });
     load()
-      .then((res) => {
+      .then(async (res) => {
         if (cancelled) return;
         const blob = res.data instanceof Blob ? res.data : new Blob([res.data], { type: file.type });
         objectUrl = URL.createObjectURL(blob);
-        setState({ url: objectUrl, blob, error: null, loading: false });
+        /*
+         * Word and Excel are read in the browser (utils/officePreview.js): Word is laid out by the
+         * preview itself, Excel is read here. A file that cannot be read still downloads — the
+         * preview failing is not the file failing.
+         */
+        const kind = previewKind(file.type || blob.type, file.name);
+        let office = null;
+        let officeError = null;
+        if (kind === 'docx' || kind === 'xlsx') {
+          try {
+            const buffer = await bytesOf(blob);
+            office = { kind, data: kind === 'docx' ? buffer : await readWorkbook(buffer) };
+          } catch (err) {
+            officeError = err?.message || 'This file could not be read for preview';
+          }
+        }
+        if (cancelled) return;
+        setState({ url: objectUrl, blob, error: null, loading: false, office, officeError });
       })
       .catch((err) => {
         if (!cancelled) setState({ url: null, blob: null, error: err?.message || 'The file could not be opened', loading: false });
@@ -57,7 +98,7 @@ export default function FilePreview({ file, load, onClose }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file?.key || file?.name]);
 
-  const type = file?.type || state.blob?.type;
+  const kind = previewKind(file?.type || state.blob?.type, file?.name);
 
   return (
     <Modal
@@ -98,15 +139,21 @@ export default function FilePreview({ file, load, onClose }) {
           {state.error}
         </div>
       )}
-      {state.url && isPdf(type) && (
+      {state.url && kind === 'pdf' && (
         <iframe title={`Preview of ${file?.name}`} src={state.url} className="h-[70vh] w-full rounded-lg border border-gray-200 dark:border-gray-700" />
       )}
-      {state.url && isImage(type) && (
+      {state.url && kind === 'image' && (
         <img src={state.url} alt={file?.name} className="mx-auto max-h-[70vh] rounded-lg" />
       )}
-      {state.url && !isPdf(type) && !isImage(type) && (
+      {state.office?.kind === 'docx' && <DocxPreview data={state.office.data} />}
+      {state.office?.kind === 'xlsx' && <XlsxPreview workbook={state.office.data} />}
+      {state.url && !['pdf', 'image'].includes(kind) && !state.office && (
         <p className="text-sm text-gray-600 dark:text-gray-300">
-          This kind of file cannot be shown in the browser. Download it to open it.
+          {state.officeError
+            ? `${state.officeError}. Download it to open it.`
+            : kind === 'legacy'
+              ? 'This is an older Word or Excel format (.doc or .xls), which cannot be shown in the browser. Download it to open it, or save it as .docx or .xlsx before uploading.'
+              : 'This kind of file cannot be shown in the browser. Download it to open it.'}
         </p>
       )}
     </Modal>

@@ -48,6 +48,21 @@ export const escapeHtml = (value) => String(value ?? '')
 const htmlOf = (opts, fallback) => opts.html ?? (opts.text ? `<span>${escapeHtml(opts.text)}</span>` : fallback);
 
 export const confirm = {
+  /*
+   * A single-button notice: something cannot be done, and why. Used where the answer is "not
+   * possible" rather than "are you sure" — a programme with no approved budget for its year, an
+   * approved record that cannot be deleted. Resolves when dismissed.
+   */
+  notice: (opts = {}) =>
+    Swal.fire({
+      ...base,
+      showCancelButton: false,
+      titleText: opts.title || 'This cannot be done yet',
+      html: htmlOf(opts, null),
+      icon: opts.icon || 'info',
+      confirmButtonText: opts.confirmText || 'OK',
+    }),
+
   delete: (opts = {}) =>
     Swal.fire({
       ...dangerBase,

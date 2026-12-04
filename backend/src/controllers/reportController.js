@@ -1,20 +1,12 @@
 const asyncHandler = require('express-async-handler');
-const PDFDocument = require('pdfkit');
 const ExcelJS = require('exceljs');
 const Program = require('../models/Program');
+const {
+  pdfPHP, label, dateText, startPdf, sectionHeading, drawTable, keyValues, signatureBlock, finishPdf, addSignatureRows,
+} = require('../utils/pdfReport');
+const { reportSignatories, reportScopeFor } = require('../utils/signatories');
+const { parseFiscalYear, yearRange, programYearClause, andClause } = require('../utils/fiscalYear');
 
-const formatPHP = (amount) =>
-  `₱${new Intl.NumberFormat('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount || 0)}`;
-/*
- * Amounts inside a PDF are written "PHP 1,234.00", not with the peso sign.
- *
- * PDFKit's built-in fonts use WinAnsi encoding, which has no ₱: the sign was written as the two
- * bytes 0x20 0xB1 and every programme report printed its budgets as " ±150,000.00". No TrueType font
- * with the glyph ships with the backend, and embedding one would add a binary asset for a single
- * character, so the PDF uses the ISO code. Spreadsheets and the web UI keep ₱, which they render.
- */
-const pdfPHP = (amount) =>
-  `PHP ${new Intl.NumberFormat('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount || 0)}`;
 const Budget = require('../models/Budget');
 const Expense = require('../models/Expense');
 const Liquidation = require('../models/Liquidation');
@@ -40,90 +32,6 @@ const reportScope = (req, filter, options = {}) => {
   applyReadScope(filter, req.user, { requestedBarangay: req.query.barangay, ...options });
 };
 
-const dateText = (d) => (d ? new Date(d).toLocaleDateString('en-PH', { year: 'numeric', month: 'short', day: 'numeric' }) : '—');
-const label = (v) => (typeof v === 'string' ? v.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : (v ?? ''));
-const ascii = (v) => String(v ?? '').replace(/[—–]/g, '-').replace(/[^\x20-\x7e]/g, (c) => (c === 'ñ' ? 'n' : c === 'Ñ' ? 'N' : '?'));
-
-/* ----------------------------------------------------------------------------------------------- *
- * PDF helpers — one table renderer for every report, so they look like one system and page alike.
- * ----------------------------------------------------------------------------------------------- */
-
-const startPdf = (res, filename, title, subtitle) => {
-  const doc = new PDFDocument({ margin: 40, size: 'A4', layout: 'landscape', bufferPages: true });
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename=${filename}`);
-  doc.pipe(res);
-  doc.font('Helvetica-Bold').fontSize(16).text(ascii(title), { align: 'center' });
-  doc.moveDown(0.3);
-  doc.font('Helvetica').fontSize(9).fillColor('#555555')
-    .text(ascii(subtitle), { align: 'center' })
-    .text(`Generated ${ascii(dateText(new Date()))}`, { align: 'center' });
-  doc.fillColor('#000000').moveDown(1);
-  return doc;
-};
-
-const sectionHeading = (doc, text) => {
-  if (doc.y > doc.page.height - 120) doc.addPage();
-  doc.moveDown(0.6).font('Helvetica-Bold').fontSize(11).fillColor('#1e3a5f').text(ascii(text), doc.page.margins.left);
-  doc.fillColor('#000000').moveDown(0.3);
-};
-
-/**
- * Draw a table. `columns` = [{ header, width (fraction of the page), align, value(row) }]. Rows wrap
- * and break across pages, repeating the header.
- */
-const drawTable = (doc, columns, rows, { emptyText = 'No records.' } = {}) => {
-  const left = doc.page.margins.left;
-  const usable = doc.page.width - doc.page.margins.left - doc.page.margins.right;
-  const widths = columns.map((c) => c.width * usable);
-  const padding = 3;
-
-  const drawRow = (cells, { bold = false, fill = null } = {}) => {
-    doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8);
-    const heights = cells.map((text, i) => doc.heightOfString(ascii(text), { width: widths[i] - padding * 2 }));
-    const height = Math.max(...heights, 10) + padding * 2;
-    if (doc.y + height > doc.page.height - doc.page.margins.bottom) {
-      doc.addPage();
-      if (!bold) drawRow(columns.map((c) => c.header), { bold: true, fill: '#e8eef5' });
-    }
-    const top = doc.y;
-    let x = left;
-    if (fill) doc.rect(left, top, usable, height).fill(fill).fillColor('#000000');
-    cells.forEach((text, i) => {
-      doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8)
-        .text(ascii(text), x + padding, top + padding, { width: widths[i] - padding * 2, align: columns[i].align || 'left' });
-      x += widths[i];
-    });
-    doc.moveTo(left, top + height).lineTo(left + usable, top + height).strokeColor('#d0d7e0').lineWidth(0.5).stroke();
-    doc.y = top + height;
-    doc.x = left;
-  };
-
-  drawRow(columns.map((c) => c.header), { bold: true, fill: '#e8eef5' });
-  if (!rows.length) {
-    doc.font('Helvetica-Oblique').fontSize(8).text(emptyText, left + padding, doc.y + padding);
-    doc.moveDown(0.5);
-    return;
-  }
-  rows.forEach((row) => drawRow(columns.map((c) => String(c.value(row) ?? ''))));
-};
-
-const keyValues = (doc, pairs) => {
-  pairs.forEach(([k, v]) => {
-    doc.font('Helvetica-Bold').fontSize(9).text(`${ascii(k)}: `, { continued: true });
-    doc.font('Helvetica').text(ascii(v));
-  });
-};
-
-const finishPdf = (doc) => {
-  const range = doc.bufferedPageRange();
-  for (let i = range.start; i < range.start + range.count; i += 1) {
-    doc.switchToPage(i);
-    doc.font('Helvetica').fontSize(7).fillColor('#888888')
-      .text(`SKIMS - page ${i + 1} of ${range.count}`, doc.page.margins.left, doc.page.height - 30, { align: 'right', width: doc.page.width - doc.page.margins.left - doc.page.margins.right });
-  }
-  doc.end();
-};
 
 /* Excel: a bold, filled header row like the templates below use. */
 const headerRow = (sheet, values) => {
@@ -150,15 +58,22 @@ const scopeLine = (req) => {
   return where;
 };
 
+/**
+ * The signature block for a downloaded report (December 2026 panel round): the SK Chairperson and the
+ * Municipal SK of the place the report covers, with their positions, from their accounts.
+ */
+const signersFor = async (req) => reportSignatories(req.user, await reportScopeFor(req.user, req.query));
+
 /* ----------------------------------------------------------------------------------------------- */
 
 exports.generateProgramReport = asyncHandler(async (req, res) => {
   const { municipalityId, startDate, endDate, fiscalYear, format = 'json' } = req.query;
   const filter = { deletedAt: null };
   if (municipalityId) filter.municipality = municipalityId;
-  if (fiscalYear) {
-    const yr = parseInt(fiscalYear);
-    filter.startDate = { $gte: new Date(yr, 0, 1), $lte: new Date(yr, 11, 31, 23, 59, 59) };
+  // A programme's fiscal year is its budget's (utils/fiscalYear.js) — the same rule as the Programs page.
+  const yr = parseFiscalYear(fiscalYear);
+  if (yr) {
+    andClause(filter, programYearClause(yr));
   } else if (startDate || endDate) {
     filter.startDate = {};
     if (startDate) filter.startDate.$gte = new Date(startDate);
@@ -199,6 +114,7 @@ exports.generateProgramReport = asyncHandler(async (req, res) => {
       { header: 'Done', width: 0.04, align: 'right', value: (p) => `${p.completionRate || 0}%` },
       { header: 'Particip.', width: 0.05, align: 'right', value: (p) => p.actualParticipants || 0 },
     ], programs, { emptyText: 'No programs in this period.' });
+    signatureBlock(doc, await signersFor(req));
     finishPdf(doc);
     return;
   }
@@ -241,6 +157,7 @@ exports.generateProgramReport = asyncHandler(async (req, res) => {
         if (row.getCell(k).value instanceof Date) row.getCell(k).numFmt = 'yyyy-mm-dd';
       });
     });
+    addSignatureRows(sheet, await signersFor(req));
 
     await sendWorkbook(res, workbook, 'program-report.xlsx');
     return;
@@ -257,9 +174,7 @@ exports.generateFinancialReport = asyncHandler(async (req, res) => {
    * liquidations only. Budgets are totalled without double counting (utils/budgetTotals.js) — a
    * barangay allocation is part of the municipal budget, not on top of it.
    */
-  const yr = fiscalYear ? parseInt(fiscalYear) : null;
-  const yearStart = yr ? new Date(yr, 0, 1) : null;
-  const yearEnd = yr ? new Date(yr, 11, 31, 23, 59, 59) : null;
+  const yr = parseFiscalYear(fiscalYear);
 
   const budgetFilter = { deletedAt: null };
   const expenseFilter = { deletedAt: null };
@@ -269,10 +184,22 @@ exports.generateFinancialReport = asyncHandler(async (req, res) => {
   reportScope(req, expenseFilter, { strict: true, ownerField: 'createdBy' });
   reportScope(req, liquidationFilter, { strict: true, ownerField: 'submittedBy' });
 
+  /*
+   * One year means the same thing here as on the module pages (utils/fiscalYear.js): a budget's own
+   * fiscal year, an expense's transaction year, and a liquidation's programme's fiscal year. These were
+   * local-time calendar bounds on the transaction and creation dates, which put a report filed in early
+   * January for December's spending into the wrong year.
+   */
+  if (yr) {
+    budgetFilter.fiscalYear = yr;
+    expenseFilter.transactionDate = yearRange(yr);
+    liquidationFilter.program = { $in: await Program.distinct('_id', programYearClause(yr)) };
+  }
+
   const [budgets, expenses, liquidations] = await Promise.all([
-    Budget.find({ ...budgetFilter, ...(yr ? { fiscalYear: yr } : {}) }).populate('municipality', 'name').populate('barangay', 'name').limit(REPORT_LIMIT),
-    Expense.find({ ...expenseFilter, ...(yearStart ? { transactionDate: { $gte: yearStart, $lte: yearEnd } } : {}) }).populate('program', 'title').populate('municipality', 'name').populate('barangay', 'name').limit(REPORT_LIMIT),
-    Liquidation.find({ ...liquidationFilter, ...(yearStart ? { createdAt: { $gte: yearStart, $lte: yearEnd } } : {}) }).populate('program', 'title').populate('municipality', 'name').populate('barangay', 'name').limit(REPORT_LIMIT),
+    Budget.find(budgetFilter).populate('municipality', 'name').populate('barangay', 'name').limit(REPORT_LIMIT),
+    Expense.find(expenseFilter).populate('program', 'title').populate('municipality', 'name').populate('barangay', 'name').limit(REPORT_LIMIT),
+    Liquidation.find(liquidationFilter).populate('program', 'title').populate('municipality', 'name').populate('barangay', 'name').limit(REPORT_LIMIT),
   ]);
 
   const approvedBudgets = budgets.filter((b) => b.status === 'approved');
@@ -354,6 +281,7 @@ exports.generateFinancialReport = asyncHandler(async (req, res) => {
       { header: 'Liquidated', width: 0.12, align: 'right', value: (l) => pdfPHP(l.liquidatedAmount) },
       { header: 'Unliquidated', width: 0.12, align: 'right', value: (l) => pdfPHP(l.variance) },
     ], liquidations, { emptyText: 'No liquidation reports.' });
+    signatureBlock(doc, await signersFor(req));
     finishPdf(doc);
     return;
   }
@@ -410,6 +338,7 @@ exports.generateFinancialReport = asyncHandler(async (req, res) => {
       const row = sheet.addRow([l.referenceNumber, l.title, l.barangay?.name || 'Municipality level', label(l.status), l.totalAmount, l.liquidatedAmount, l.variance]);
       [5, 6, 7].forEach((col) => { row.getCell(col).numFmt = PHP_FMT; });
     });
+    addSignatureRows(sheet, await signersFor(req));
     sheet.columns.forEach((c, i) => { c.width = [16, 36, 22, 16, 16, 16, 16, 12][i] || 14; });
 
     await sendWorkbook(res, workbook, 'financial-report.xlsx');
@@ -423,10 +352,8 @@ exports.generateYouthReport = asyncHandler(async (req, res) => {
   const { municipalityId, fiscalYear, format = 'json' } = req.query;
   const filter = { deletedAt: null };
   if (municipalityId) filter.municipality = municipalityId;
-  if (fiscalYear) {
-    const yr = parseInt(fiscalYear);
-    filter.createdAt = { $gte: new Date(yr, 0, 1), $lte: new Date(yr, 11, 31, 23, 59, 59) };
-  }
+  const yr = parseFiscalYear(fiscalYear);
+  if (yr) filter.createdAt = yearRange(yr);
   reportScope(req, filter);
 
   const members = await YouthMember.find(filter)
@@ -477,6 +404,7 @@ exports.generateYouthReport = asyncHandler(async (req, res) => {
     drawTable(doc, [{ header: 'Educational attainment', width: 0.5, value: (r) => r.k }, { header: 'Members', width: 0.2, align: 'right', value: (r) => r.n }], asRows(educationBreakdown));
     sectionHeading(doc, 'By barangay');
     drawTable(doc, [{ header: 'Barangay', width: 0.5, value: (r) => r.k }, { header: 'Members', width: 0.2, align: 'right', value: (r) => r.n }], asRows(barangayBreakdown));
+    signatureBlock(doc, await signersFor(req));
     finishPdf(doc);
     return;
   }
@@ -494,6 +422,7 @@ exports.generateYouthReport = asyncHandler(async (req, res) => {
       asRows(obj).forEach((r) => summary.addRow([r.k, r.n]));
       summary.addRow([]);
     });
+    addSignatureRows(summary, await signersFor(req));
     summary.getColumn(1).width = 34;
 
     /*
@@ -830,16 +759,18 @@ exports.generateTemplate = asyncHandler(async (req, res) => {
     sheet.addRow([]);
     sheet.addRow(['CERTIFICATION:']);
     sheet.addRow(['I hereby certify that the above expenses were incurred in connection with official SK functions and are supported by valid receipts/documents.']);
-    sheet.addRow([]);
-    sheet.addRow(['Prepared by:', '', '', '', 'Approved by:', '']);
-    sheet.addRow([]);
-    sheet.addRow(['SK Treasurer', '', '', '', 'SK Chairperson', '']);
 
     sheet.columns = [
       { width: 5 }, { width: 35 }, { width: 16 },
       { width: 16 }, { width: 16 }, { width: 16 },
     ];
   }
+
+  /*
+   * The fill-in templates carry the same signature block as the reports, with the names already in.
+   * Not the youth roster: it is an IMPORT file, and every row under its header is read back as a member.
+   */
+  if (name !== 'youth-roster') addSignatureRows(workbook.worksheets[0], await signersFor(req));
 
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename=skims-template-${name}.xlsx`);

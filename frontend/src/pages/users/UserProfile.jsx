@@ -111,7 +111,10 @@ export default function UserProfile() {
   });
 
   const { register, handleSubmit, formState: { errors } } = useForm({
-    defaultValues: { firstName: user?.firstName, lastName: user?.lastName, contactNumber: user?.contactNumber },
+    defaultValues: {
+      firstName: user?.firstName, lastName: user?.lastName, contactNumber: user?.contactNumber,
+      ...(user?.role !== 'youth' ? { position: user?.position || '' } : {}),
+    },
   });
   const { register: regPwd, handleSubmit: handlePwd, reset: resetPwd, formState: { errors: pwdErrors } } = useForm();
 
@@ -343,6 +346,27 @@ export default function UserProfile() {
                   className={control}
                 />
               </Field>
+
+              {/*
+                * The official title printed under this officer's name where they sign a generated
+                * report or budget proposal (December 2026 panel round). Without one, the role's
+                * name is printed. Staff only.
+                */}
+              {user?.role !== 'youth' && (
+                <Field
+                  id="position"
+                  label="Position"
+                  optional
+                  error={errors.position}
+                  hint="Printed under your name where you sign generated reports and budget proposals — e.g. SK Federation President."
+                >
+                  <input
+                    {...register('position', { maxLength: { value: 100, message: 'Use 100 characters or fewer' } })}
+                    placeholder="e.g., SK Chairperson, Barangay Agot"
+                    className={control}
+                  />
+                </Field>
+              )}
 
               <button
                 type="submit"

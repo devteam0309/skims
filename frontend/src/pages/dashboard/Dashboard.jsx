@@ -10,6 +10,9 @@ import { PageLoader } from '../../components/shared/LoadingSpinner';
 import StatusBadge from '../../components/shared/StatusBadge';
 import { formatCurrency, formatDate, getRelativeTime } from '../../utils/formatters';
 import useAuthStore from '../../store/authStore';
+import useFiscalYearStore from '../../store/fiscalYearStore';
+import FiscalYearSelect from '../../components/shared/FiscalYearSelect';
+import { fiscalYearParam } from '../../utils/fiscalYear';
 import { ROLE_LABELS, BARANGAY_BOUND_ROLES } from '../../utils/constants';
 import { Link } from 'react-router-dom';
 
@@ -18,9 +21,11 @@ export default function Dashboard() {
   // Only for a role a barangay actually scopes; an admin tier with one recorded is still
   // municipality-wide, so naming it would misdescribe their figures.
   const barangayScope = BARANGAY_BOUND_ROLES.includes(user?.role) ? user?.barangay?.name : null;
+  // The figures are one fiscal year's, the same year the other modules are showing (December 2026).
+  const fiscalYear = useFiscalYearStore((s) => s.fiscalYear);
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['dashboard'],
-    queryFn: () => dashboardService.get().then((r) => r.data.data),
+    queryKey: ['dashboard', fiscalYear],
+    queryFn: () => dashboardService.get(fiscalYearParam(fiscalYear)).then((r) => r.data.data),
     refetchInterval: 60000,
   });
 
@@ -38,7 +43,8 @@ export default function Dashboard() {
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
-      <header>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
         <h1 className="page-title">Good {greeting}, {user?.firstName}</h1>
         <p className="page-subtitle">
           {ROLE_LABELS[user?.role]} · {user?.municipality?.name || 'All Municipalities'}
@@ -57,6 +63,8 @@ export default function Dashboard() {
             municipality&rsquo;s — SK funds are drawn per municipality and fiscal year.
           </p>
         )}
+        </div>
+        <FiscalYearSelect id="dashboard-fiscal-year" />
       </header>
 
       {/*

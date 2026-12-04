@@ -1,7 +1,7 @@
 const request = require('supertest');
 const app = require('../app');
 const { connect, disconnect, clearDB } = require('./setup');
-const { createUser, createMunicipality, createBudget, createProgram, authHeader } = require('./helpers');
+const { createUser, createMunicipality, createBudget, createProgram, fundPrograms, authHeader } = require('./helpers');
 const Program = require('../models/Program');
 const YouthMember = require('../models/YouthMember');
 
@@ -72,8 +72,10 @@ describe('programs are municipality-isolated', () => {
    */
   it('ignores a municipality supplied in the create body', async () => {
     const mine = await createMunicipality({ name: 'Mogpog', code: 'MOG' });
-    const theirs = await createMunicipality({ name: 'Sta. Cruz', code: 'STC' });
+    const theirs = await createMunicipality({ name: 'Santa Cruz', code: 'STC' });
     const { token } = await createUser({ role: 'sk_chairperson', municipality: mine._id });
+    // Only the caller's own municipality has a budget to fund it from.
+    await fundPrograms(mine._id, { categories: ['sports'] });
 
     const res = await request(app).post('/api/programs').set(authHeader(token)).send({
       title: 'Smuggled Program',

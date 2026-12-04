@@ -37,6 +37,12 @@ const budgetSchema = new mongoose.Schema(
     },
     approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     approvedAt: Date,
+    // When it was last sent for approval — the "date submitted" the panel asked to see, as expenses
+    // and liquidations already show. Budgets submitted before December 2026 have none recorded;
+    // scripts/migrate-panel-2026-12.js recovers it from the audit log.
+    submittedAt: Date,
+    rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    rejectedAt: Date,
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     notes: String,
     attachments: [{ fileName: String, fileUrl: String }],

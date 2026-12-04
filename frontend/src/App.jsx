@@ -142,6 +142,8 @@ export default function App() {
           <Route path="/programs/:id" element={<ProgramDetail />} />
           <Route path="/programs/:id/edit" element={<ProtectedRoute roles={PROGRAM_EDITORS}><ProgramEdit /></ProtectedRoute>} />
           <Route path="/budgets" element={<Budgets />} />
+          {/* One budget's own page over the list — what a programme's "Linked Budget" links to. */}
+          <Route path="/budgets/:id" element={<Budgets />} />
           <Route path="/expenses" element={<Expenses />} />
           <Route path="/liquidations" element={<Liquidations />} />
           <Route path="/finance/barangays" element={<ProtectedRoute roles={FINANCE_MONITORS}><BarangayFinances /></ProtectedRoute>} />

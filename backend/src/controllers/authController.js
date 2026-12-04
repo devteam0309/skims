@@ -377,8 +377,16 @@ exports.getMe = asyncHandler(async (req, res) => {
 });
 
 exports.updateProfile = asyncHandler(async (req, res) => {
-  const allowed = ['firstName', 'lastName', 'contactNumber'];
+  /*
+   * `position` is the title printed under the officer's name where they sign a generated report or
+   * budget proposal (December 2026 panel round). Staff only: a youth account signs nothing.
+   */
+  const allowed = ['firstName', 'lastName', 'contactNumber', ...(req.user.role === 'youth' ? [] : ['position'])];
   const updates = Object.fromEntries(Object.entries(req.body).filter(([k]) => allowed.includes(k)));
+  if (typeof updates.position === 'string') {
+    updates.position = updates.position.trim();
+    if (updates.position.length > 100) return errorResponse(res, 400, 'Position must be 100 characters or fewer');
+  }
 
   if (req.file) {
     // Delete old avatar from Cloudinary before uploading new one

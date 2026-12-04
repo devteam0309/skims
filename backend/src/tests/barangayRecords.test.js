@@ -8,7 +8,7 @@
 const request = require('supertest');
 const app = require('../app');
 const { connect, disconnect, clearDB } = require('./setup');
-const { createUser, createMunicipality, createBarangay, createProgram, authHeader, PDF } = require('./helpers');
+const { createUser, createMunicipality, createBarangay, createProgram, fundPrograms, authHeader, PDF } = require('./helpers');
 const Document = require('../models/Document');
 const Announcement = require('../models/Announcement');
 const Program = require('../models/Program');
@@ -236,9 +236,15 @@ describe('programme implementation date (3.1)', () => {
     title: 'Agot Coastal Clean-Up', description: 'Quarterly coastal clean-up with volunteers.', category: 'environment',
     startDate: '2026-11-01', endDate: '2026-11-20', targetParticipants: 40, ...extra,
   });
+  // Agot's FY 2026 allocation funds the programme (December 2026: a programme needs one).
+  const funded = async () => {
+    const w = await world();
+    await fundPrograms(w.boac._id, { barangay: w.agot._id, categories: ['environment'] });
+    return w;
+  };
 
   it('stores the implementation date apart from the preparation period and returns it', async () => {
-    const w = await world();
+    const w = await funded();
     const res = await request(app).post('/api/programs').set(authHeader(w.chair.token)).send(PROGRAM({ implementationDate: '2026-11-28' }));
     expect(res.status).toBe(201);
     const p = await Program.findById(res.body.data._id);
@@ -249,21 +255,21 @@ describe('programme implementation date (3.1)', () => {
   });
 
   it('is never derived from the other dates when left out', async () => {
-    const w = await world();
+    const w = await funded();
     const res = await request(app).post('/api/programs').set(authHeader(w.chair.token)).send(PROGRAM());
     expect(res.status).toBe(201);
     expect((await Program.findById(res.body.data._id)).implementationDate).toBeNull();
   });
 
   it('refuses an implementation date before the preparation period opens', async () => {
-    const w = await world();
+    const w = await funded();
     const res = await request(app).post('/api/programs').set(authHeader(w.chair.token)).send(PROGRAM({ implementationDate: '2026-10-15' }));
     expect(res.status).toBe(400);
     expect(res.body.message).toMatch(/implementation date/i);
   });
 
   it('will not mark a programme completed until the implementation date is recorded', async () => {
-    const w = await world();
+    const w = await funded();
     const { body: { data: p } } = await request(app).post('/api/programs').set(authHeader(w.chair.token)).send(PROGRAM());
     const early = await request(app).patch(`/api/programs/${p._id}/status`).set(authHeader(w.chair.token)).send({ status: 'completed' });
     expect(early.status).toBe(400);

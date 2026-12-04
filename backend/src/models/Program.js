@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { attachmentSchema } = require('./schemas/attachment');
 
 const PROGRAM_STATUSES = ['planned', 'ongoing', 'delayed', 'completed', 'cancelled'];
 
@@ -52,10 +53,20 @@ const programSchema = new mongoose.Schema(
     committedAmount: { type: Number, default: 0 },
     municipality: { type: mongoose.Schema.Types.ObjectId, ref: 'Municipality', required: true },
     barangay: { type: mongoose.Schema.Types.ObjectId, ref: 'Barangay' },
-    // Optional by design: a program may be planned and submitted for approval before any budget
-    // exists for it. Requiring an amount here blocked exactly that.
+    // The programme's own amount. Still optional: what is required (December 2026) is the budget it
+    // is funded FROM — see budgetRef below — not that the amount be known on the day it is planned.
     budget: { type: Number, default: 0, min: 0 },
+    /*
+     * The approved budget this programme is funded from, and that budget's fiscal year.
+     *
+     * Optional until December 2026, when the panel reversed the earlier round: the fiscal year's
+     * budget, with its category allocations, is created and approved FIRST, so a new programme must
+     * name it — and its category must be one that budget allocates money to. programController
+     * resolves both on create and refuses a programme with neither. Programmes created before then
+     * may have no link; their fiscal year is read from their start date (utils/fiscalYear.js).
+     */
     budgetRef: { type: mongoose.Schema.Types.ObjectId, ref: 'Budget', default: null },
+    fiscalYear: { type: Number, default: null },
     actualExpenses: { type: Number, default: 0 },
     /*
      * Three dates, three meanings — the panel asked for them to be kept apart:
@@ -76,14 +87,20 @@ const programSchema = new mongoose.Schema(
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     assignedOfficers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     milestones: [milestoneSchema],
-    attachments: [
-      {
-        fileName: String,
-        fileUrl: String,
-        fileType: String,
-        uploadedAt: { type: Date, default: Date.now },
-      },
-    ],
+    /*
+     * Files attached to the programme (the panel's word: "attachments", not supporting documents) —
+     * a proposal, a letter, a design. Private like every other upload: stored through
+     * services/fileStorage.js and served only through GET /programs/:id/attachments/:attachmentId.
+     * The old `{ fileName, fileUrl }` shape is a subset of this schema, so nothing stored is lost.
+     */
+    attachments: [attachmentSchema],
+    /*
+     * When the programme was marked completed, and whether the system did it. An approved programme
+     * whose implementation day has passed is completed automatically (utils/programLifecycle.js) —
+     * the panel's request — and the record says so rather than looking like someone clicked it.
+     */
+    completedAt: { type: Date, default: null },
+    autoCompleted: { type: Boolean, default: false },
     completionRate: { type: Number, default: 0, min: 0, max: 100 },
     accomplishmentReport: { type: String },
     isPublic: { type: Boolean, default: true },
@@ -102,6 +119,8 @@ programSchema.index({ municipality: 1, status: 1, deletedAt: 1 });
 programSchema.index({ municipality: 1, category: 1, deletedAt: 1 });
 programSchema.index({ startDate: 1, endDate: 1 });
 programSchema.index({ implementationDate: 1 });
+programSchema.index({ municipality: 1, fiscalYear: 1, deletedAt: 1 });
+programSchema.index({ approvalStatus: 1, status: 1, implementationDate: 1 });
 programSchema.index({ municipality: 1, barangay: 1, deletedAt: 1 });
 programSchema.index({ deletedAt: 1 });
 programSchema.index({ title: 'text', description: 'text' });

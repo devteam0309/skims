@@ -18,6 +18,8 @@ const { storeFiles, removeFile, sendFile } = require('../services/fileStorage');
 const { storageRefOf } = require('../models/schemas/attachment');
 const { withTransaction, sessionOpts, httpError } = require('../utils/transaction');
 const { sendQuietly } = require('../utils/mail');
+const { parseFiscalYear, programYearClause } = require('../utils/fiscalYear');
+const { notifyCreatorAndChair } = require('../services/notificationService');
 
 const MAX_LIMIT = 100;
 const { pickCreatable } = require('../utils/writeFields');
@@ -84,6 +86,10 @@ exports.getLiquidations = asyncHandler(async (req, res) => {
     { title: { $regex: escapeRegex(search), $options: 'i' } },
     { referenceNumber: { $regex: escapeRegex(search), $options: 'i' } },
   ];
+  // A report's fiscal year is its programme's (utils/fiscalYear.js). Ids only — the programmes are
+  // not returned, and the report scope below still decides which reports are.
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  if (fiscalYear && !program) filter.program = { $in: await Program.distinct('_id', programYearClause(fiscalYear)) };
   applyReadScope(filter, req.user, { ...LIQ_SCOPE, requestedBarangay: req.query.barangay });
 
   const { safePage, safeLimit, skip } = parsePagination(req.query, { maxLimit: MAX_LIMIT });
@@ -144,8 +150,10 @@ exports.createLiquidation = asyncHandler(async (req, res) => {
    * report could name another municipality's programme, and — worse — another municipality's
    * expenses, which approving the report would then have marked as liquidated.
    */
+  let linkedProgram = null;
   if (liqData.program) {
-    const program = await Program.findOne({ _id: liqData.program, deletedAt: null }).select('municipality barangay');
+    linkedProgram = await Program.findOne({ _id: liqData.program, deletedAt: null }).select('municipality barangay budgetRef fiscalYear');
+    const program = linkedProgram;
     if (!program) return errorResponse(res, 404, 'Program not found');
     if (idOf(program.municipality) !== idOf(liqData.municipality) || readScopeViolation(program, req.user)) {
       return errorResponse(res, 403, 'That program belongs to another municipality or barangay');
@@ -155,9 +163,24 @@ exports.createLiquidation = asyncHandler(async (req, res) => {
     }
   }
 
+  /*
+   * The report is connected to the programme's budget (December 2026 panel round): with no budget
+   * named, it takes the one the programme is funded from — when that budget is the report's own
+   * level's, which the check below enforces for a named one too.
+   */
+  if (!liqData.budget && linkedProgram?.budgetRef) {
+    const own = await Budget.exists({
+      _id: linkedProgram.budgetRef, deletedAt: null, municipality: liqData.municipality, barangay: liqData.barangay || null,
+    });
+    if (own) liqData.budget = linkedProgram.budgetRef;
+  }
+
   if (liqData.budget) {
-    const budget = await Budget.findOne({ _id: liqData.budget, deletedAt: null }).select('municipality barangay');
+    const budget = await Budget.findOne({ _id: liqData.budget, deletedAt: null }).select('municipality barangay fiscalYear');
     if (!budget) return errorResponse(res, 404, 'Budget not found');
+    if (linkedProgram?.fiscalYear && budget.fiscalYear !== linkedProgram.fiscalYear) {
+      return errorResponse(res, 400, `The program belongs to fiscal year ${linkedProgram.fiscalYear}, but the budget is for ${budget.fiscalYear}`);
+    }
     if (idOf(budget.municipality) !== idOf(liqData.municipality) || idOf(budget.barangay) !== idOf(liqData.barangay)) {
       return errorResponse(res, 400, 'A liquidation report can only reference its own barangay\'s (or, at municipal level, the municipal) budget');
     }
@@ -381,16 +404,16 @@ const decide = (decision) => asyncHandler(async (req, res) => {
     oldValues: { status: liq.status }, newValues: { status: decision }, details: { reason },
   });
 
-  if (liq.submittedBy) {
-    Notification.create({
-      recipient: liq.submittedBy,
-      type: 'approval_rejected',
-      title: decision === 'returned' ? 'Liquidation Report Returned' : 'Liquidation Report Rejected',
-      message: `Your liquidation report "${liq.referenceNumber}" was ${decision}. Reason: ${reason}`,
-      link: '/liquidations',
-      priority: 'high',
-    }).catch(() => {});
+  // To whoever filed it and to the barangay's chairperson, with the reason in the message.
+  await notifyCreatorAndChair({ createdBy: liq.submittedBy, barangay: liq.barangay }, {
+    type: 'approval_rejected',
+    title: decision === 'returned' ? 'Liquidation Report Returned' : 'Liquidation Report Rejected',
+    message: `Liquidation report "${liq.referenceNumber}" was ${decision}. Reason: ${reason}`,
+    link: '/liquidations',
+    priority: 'high',
+  });
 
+  if (liq.submittedBy) {
     User.findById(liq.submittedBy).select('email firstName').then((submitter) => {
       if (submitter) sendQuietly(decision === 'returned' ? 'sendLiquidationReturned' : 'sendLiquidationRejected', submitter, liq, reason);
     }).catch(() => {});

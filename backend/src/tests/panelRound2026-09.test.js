@@ -8,7 +8,7 @@
 const request = require('supertest');
 const app = require('../app');
 const { connect, disconnect, clearDB } = require('./setup');
-const { createUser, createMunicipality, createBudget, authHeader } = require('./helpers');
+const { createUser, createMunicipality, createBudget, fundPrograms, authHeader } = require('./helpers');
 const Program = require('../models/Program');
 const YouthMember = require('../models/YouthMember');
 
@@ -35,17 +35,24 @@ const programBody = (extra = {}) => ({
  * Items 3 & 4 — "Unable to create a new program" / "Resource not found" when editing
  * --------------------------------------------------------------------------------------------- */
 describe('programs: a blank optional reference must not fail the write', () => {
-  it('creates a program when no budget is linked (budgetRef arrives as "")', async () => {
-    const { token } = await createUser({ role: 'sk_chairperson' });
+  /*
+   * Since December 2026 every programme is funded from its fiscal year's approved budget, so "no
+   * budget linked" no longer exists. What these pin still matters: a blank `budgetRef` from the form
+   * is not a CastError and not an instruction to unlink — the fiscal year's budget is linked instead.
+   */
+  it('creates a program when budgetRef arrives as "" — linking its fiscal year budget instead', async () => {
+    const { token, municipalityId } = await createUser({ role: 'sk_chairperson' });
+    const budget = await fundPrograms(municipalityId, { categories: ['governance'] });
     const res = await request(app).post('/api/programs').set(authHeader(token))
       .send(programBody({ budgetRef: '', barangay: '' }));
 
     expect(res.status).toBe(201);
-    expect(res.body.data.budgetRef).toBeFalsy();
+    expect(res.body.data.budgetRef).toBe(budget._id.toString());
   });
 
-  it('saves an edit when no budget is linked', async () => {
+  it('saves an edit when the form posts a blank budget', async () => {
     const { user, token, municipalityId } = await createUser({ role: 'sk_chairperson' });
+    await fundPrograms(municipalityId, { categories: ['governance'] });
     const created = await request(app).post('/api/programs').set(authHeader(token)).send(programBody());
     expect(created.status).toBe(201);
 
@@ -58,9 +65,11 @@ describe('programs: a blank optional reference must not fail the write', () => {
     expect(user._id).toBeDefined();
   });
 
-  it('clears a linked budget rather than rejecting the update', async () => {
+  it('keeps the linked budget when the form posts a blank one, rather than rejecting the update', async () => {
     const { user, token, municipalityId } = await createUser({ role: 'sk_chairperson' });
-    const budget = await createBudget(municipalityId, user._id, { status: 'approved' });
+    const budget = await createBudget(municipalityId, user._id, {
+      status: 'approved', allocations: [{ category: 'governance', amount: 100000 }],
+    });
 
     const created = await request(app).post('/api/programs').set(authHeader(token))
       .send(programBody({ budgetRef: budget._id.toString() }));
@@ -72,7 +81,7 @@ describe('programs: a blank optional reference must not fail the write', () => {
     expect(res.status).toBe(200);
 
     const after = await Program.findById(created.body.data._id);
-    expect(after.budgetRef).toBeFalsy();
+    expect(after.budgetRef.toString()).toBe(budget._id.toString());
   });
 
   // The masking is the reason this took a panel round to surface: a bad field read as a missing record.
@@ -96,7 +105,8 @@ describe('programs: a blank optional reference must not fail the write', () => {
  * Item 5 — "the programs being searched for do not appear in the search results"
  * --------------------------------------------------------------------------------------------- */
 describe('programs: search matches partial terms', () => {
-  const seed = async (token) => {
+  const seed = async (token, municipalityId) => {
+    await fundPrograms(municipalityId, { categories: ['governance'] });
     await request(app).post('/api/programs').set(authHeader(token)).send(programBody());
     await request(app).post('/api/programs').set(authHeader(token)).send(programBody({
       title: 'Coastal Clean-Up Drive', description: 'Shoreline clean-up across the coastal barangays.',
@@ -109,8 +119,8 @@ describe('programs: search matches partial terms', () => {
     ['Youth Lead', 'a phrase ending mid-word'],
     ['SUMMIT', 'different casing'],
   ])('finds the summit by %s (%s)', async (term) => {
-    const { token } = await createUser({ role: 'sk_chairperson' });
-    await seed(token);
+    const { token, municipalityId } = await createUser({ role: 'sk_chairperson' });
+    await seed(token, municipalityId);
 
     const res = await request(app).get(`/api/programs?search=${encodeURIComponent(term)}`).set(authHeader(token));
     expect(res.status).toBe(200);
@@ -119,8 +129,8 @@ describe('programs: search matches partial terms', () => {
   });
 
   it('matches the description as well as the title', async () => {
-    const { token } = await createUser({ role: 'sk_chairperson' });
-    await seed(token);
+    const { token, municipalityId } = await createUser({ role: 'sk_chairperson' });
+    await seed(token, municipalityId);
 
     const res = await request(app).get('/api/programs?search=shoreline').set(authHeader(token));
     expect(res.body.data).toHaveLength(1);
@@ -129,8 +139,8 @@ describe('programs: search matches partial terms', () => {
 
   // The term is data, not a pattern: unescaped, this would match everything.
   it('treats regex metacharacters as literal text', async () => {
-    const { token } = await createUser({ role: 'sk_chairperson' });
-    await seed(token);
+    const { token, municipalityId } = await createUser({ role: 'sk_chairperson' });
+    await seed(token, municipalityId);
 
     const res = await request(app).get('/api/programs?search=.*').set(authHeader(token));
     expect(res.status).toBe(200);
@@ -138,10 +148,10 @@ describe('programs: search matches partial terms', () => {
   });
 
   it('keeps search inside the caller\'s own municipality', async () => {
-    const { token } = await createUser({ role: 'sk_chairperson' });
-    await seed(token);
+    const { token, municipalityId } = await createUser({ role: 'sk_chairperson' });
+    await seed(token, municipalityId);
     const other = await createUser({ role: 'sk_chairperson' });
-    await seed(other.token);
+    await seed(other.token, other.municipalityId);
 
     const res = await request(app).get('/api/programs?search=Lead').set(authHeader(token));
     expect(res.body.data).toHaveLength(1);
@@ -222,8 +232,12 @@ describe('dilg_representative: reads the province, writes nothing', () => {
     const dilg = await createUser({ role: 'dilg_representative', municipality: null });
     const a = await createUser({ role: 'sk_chairperson' });
     const b = await createUser({ role: 'sk_chairperson' });
-    await request(app).post('/api/programs').set(authHeader(a.token)).send(programBody());
-    await request(app).post('/api/programs').set(authHeader(b.token)).send(programBody({ title: 'Coastal Clean-Up Drive' }));
+    // FY 2027, so the FY 2026 budgets the approval tests below create do not collide with these.
+    const fy2027 = { startDate: '2027-01-15', endDate: '2027-12-31' };
+    await fundPrograms(a.municipalityId, { fiscalYear: 2027, categories: ['governance'] });
+    await fundPrograms(b.municipalityId, { fiscalYear: 2027, categories: ['governance'] });
+    await request(app).post('/api/programs').set(authHeader(a.token)).send(programBody(fy2027));
+    await request(app).post('/api/programs').set(authHeader(b.token)).send(programBody({ title: 'Coastal Clean-Up Drive', ...fy2027 }));
     return { dilg, a, b };
   };
 

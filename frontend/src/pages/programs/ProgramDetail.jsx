@@ -5,8 +5,12 @@ import {
   ArrowLeft, Edit, Trash2, Calendar, Banknote, Users, Target,
   CheckCircle2, Clock, AlertCircle, Link2,
 } from 'lucide-react';
+import { useState } from 'react';
 import { programService } from '../../services/programService';
 import StatusBadge from '../../components/shared/StatusBadge';
+import FilePreview, { saveBlob } from '../../components/shared/FilePreview';
+import { AttachmentList, ProofPicker } from '../../components/shared/Attachments';
+import { ATTACHMENT_TYPES } from './ProgramCreate';
 import ParticipantRequests from '../../components/shared/ParticipantRequests';
 import { PageLoader } from '../../components/shared/LoadingSpinner';
 import { formatCurrency, formatDate } from '../../utils/formatters';
@@ -33,16 +37,21 @@ export default function ProgramDetail() {
     retry: (count, err) => ![403, 404].includes(err?.status) && count < 2,
   });
 
+  // refreshAll rather than the array form of invalidateQueries, which TanStack v5 reads as
+  // "refetch everything" (utils/queryRefresh.js).
   const deleteMutation = useMutation({
     mutationFn: () => programService.delete(id),
-    onSuccess: () => { toast.success('Program deleted'); navigate('/programs'); queryClient.invalidateQueries(['programs']); },
+    onSuccess: () => { toast.success('Program deleted'); navigate('/programs'); refreshAll(queryClient); },
     onError: (e) => toast.error(e.message || 'Delete failed'),
   });
 
   const statusMutation = useMutation({
     mutationFn: (status) => programService.updateStatus(id, status),
-    onSuccess: () => { toast.success('Status updated'); queryClient.invalidateQueries(['program', id]); },
-    onError: (e) => toast.error(e.message || 'Status update failed'),
+    onSuccess: () => { toast.success('Status updated'); refreshAll(queryClient); },
+    // e.g. reopening a programme whose implementation day has passed — explained, not just toasted.
+    onError: (e) => (e.status === 400
+      ? confirm.notice({ title: 'The status cannot change', text: e.message, icon: 'warning' })
+      : toast.error(e.message || 'Status update failed')),
   });
 
   const handleDelete = async () => {
@@ -270,6 +279,16 @@ export default function ProgramDetail() {
         </div>
       )}
 
+      {/* Panel item 13: the system completed it, and says so rather than looking hand-edited. */}
+      {program.status === 'completed' && program.autoCompleted && (
+        <div className="rounded-xl border border-green-200 bg-green-50 p-4 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+          <p className="text-sm text-green-800 dark:text-emerald-200">
+            Completed automatically{program.completedAt ? ` on ${formatDate(program.completedAt)}` : ''} — its implementation date
+            {program.implementationDate ? ` (${formatDate(program.implementationDate)})` : ''} has passed.
+          </p>
+        </div>
+      )}
+
       {program.approvalStatus === 'submitted' && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-500/30 dark:bg-amber-500/10">
           <p className="text-sm text-amber-800 dark:text-amber-200">
@@ -435,6 +454,7 @@ export default function ProgramDetail() {
               </div>
             </section>
           )}
+          <ProgramAttachments program={program} canEdit={canEdit} />
         </div>
 
         <div className="space-y-4">
@@ -445,6 +465,7 @@ export default function ProgramDetail() {
                 ['Created By', program.createdBy ? `${program.createdBy.firstName} ${program.createdBy.lastName}` : 'Unknown'],
                 ['Municipality', program.municipality?.name || 'N/A'],
                 ['Barangay', program.barangay?.name || 'All Barangays'],
+                ['Fiscal year', program.fiscalYear || program.budgetRef?.fiscalYear ? `FY ${program.fiscalYear || program.budgetRef.fiscalYear}` : 'Not recorded'],
                 ['Visibility', program.isPublic ? 'Public' : 'Internal'],
                 /*
                  * The three dates mean three different things, and the panel asked that they not be
@@ -584,5 +605,73 @@ function MilestoneIcon({ status }) {
     <span aria-hidden="true" className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${bg}`}>
       <Icon size={14} className={fg} />
     </span>
+  );
+}
+
+/**
+ * The programme's attachments (panel item 11): each opens in the app before it is downloaded, and
+ * the programme's editors can add more or remove one.
+ */
+function ProgramAttachments({ program, canEdit }) {
+  const queryClient = useQueryClient();
+  const [preview, setPreview] = useState(null);
+  const [adding, setAdding] = useState([]);
+
+  const add = useMutation({
+    mutationFn: () => {
+      const body = new FormData();
+      adding.forEach(({ file, type }) => { body.append('attachments', file); body.append('documentTypes', type || 'attachment'); });
+      return programService.addAttachments(program._id, body);
+    },
+    onSuccess: () => { toast.success('Attachments added'); setAdding([]); refreshAll(queryClient); },
+    onError: (e) => toast.error(e.message || 'Could not attach the files'),
+  });
+  const remove = useMutation({
+    mutationFn: (attachmentId) => programService.removeAttachment(program._id, attachmentId),
+    onSuccess: () => { toast.success('Attachment removed'); refreshAll(queryClient); },
+    onError: (e) => toast.error(e.message || 'Could not remove the attachment'),
+  });
+
+  const download = async (a) => {
+    try {
+      const res = await programService.attachment(program._id, a._id);
+      saveBlob(res.data, a.originalName);
+    } catch (e) {
+      toast.error(e.message || 'Could not download the file');
+    }
+  };
+  const onRemove = async (a) => {
+    const r = await confirm.delete({ title: 'Remove this attachment?', text: `${a.originalName || 'The file'} will be removed from the program.`, confirmText: 'Remove' });
+    if (r.isConfirmed) remove.mutate(a._id);
+  };
+
+  return (
+    <section aria-labelledby="program-attachments" className="rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-800">
+      <h2 id="program-attachments" className="section-heading mb-3">Attachments</h2>
+      <AttachmentList
+        attachments={program.attachments || []}
+        onPreview={setPreview}
+        onDownload={download}
+        onRemove={canEdit ? onRemove : undefined}
+        emptyText="No attachments yet."
+      />
+      {canEdit && (
+        <div className="mt-3 space-y-2 rounded-xl border border-dashed border-gray-300 p-3 dark:border-gray-600">
+          <p className="text-xs font-medium text-gray-700 dark:text-gray-200">Add attachments</p>
+          <ProofPicker id="program-more-attachments" value={adding} onChange={setAdding} typeOptions={ATTACHMENT_TYPES} onReject={(m) => toast.error(m)} />
+          {adding.length > 0 && (
+            <button type="button" onClick={() => add.mutate()} disabled={add.isPending}
+              className="rounded-lg bg-navy-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-navy-800 disabled:opacity-50">
+              {add.isPending ? 'Uploading…' : `Upload ${adding.length} file${adding.length === 1 ? '' : 's'}`}
+            </button>
+          )}
+        </div>
+      )}
+      <FilePreview
+        file={preview ? { key: preview._id, name: preview.originalName, type: preview.fileType } : null}
+        load={() => programService.attachment(program._id, preview._id, { inline: true })}
+        onClose={() => setPreview(null)}
+      />
+    </section>
   );
 }
