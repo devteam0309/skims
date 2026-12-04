@@ -8,6 +8,9 @@ import DataTable from '../../components/shared/DataTable';
 import StatusBadge from '../../components/shared/StatusBadge';
 import Modal from '../../components/shared/Modal';
 import SearchInput from '../../components/shared/SearchInput';
+import FiscalYearSelect from '../../components/shared/FiscalYearSelect';
+import useFiscalYearStore from '../../store/fiscalYearStore';
+import { fiscalYearParam, currentFiscalYear, yearOfDateInput } from '../../utils/fiscalYear';
 import SelectAllCheckbox from '../../components/shared/SelectAllCheckbox';
 import RecycleBinTable from '../../components/shared/RecycleBinTable';
 import { ProofPicker, appendProof } from '../../components/shared/Attachments';
@@ -42,12 +45,23 @@ const emptyForm = () => ({
   transactionDate: '', vendorName: '', budget: '', program: '',
 });
 const FIRST_FILTERS = { page: 1, limit: 10, search: '', type: '', status: '', barangay: '' };
+// Approved expenses have been deducted from a budget and liquidated ones accounted for; the server
+// refuses to delete either. A reversed approval returns an expense to the deletable states.
+const UNDELETABLE = ['approved', 'liquidated'];
+/*
+ * The programmes an expense can be recorded against: approved ones, whatever their progress — a
+ * receipt often arrives after the activity is over. This was `status: 'ongoing'` alone, and a
+ * programme stays `planned` until someone changes it by hand, so the list was nearly always empty
+ * (panel item 7).
+ */
+const EXPENSE_PROGRAM_STATUSES = 'planned,ongoing,delayed,completed';
 
 export default function Expenses() {
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
   const [showModal, setShowModal] = useState(false);
   const [filters, setFilters] = useState(FIRST_FILTERS);
+  const fiscalYear = useFiscalYearStore((s) => s.fiscalYear);
   const [form, setForm] = useState(emptyForm());
   const [proof, setProof] = useState([]);
   const [selectedIds, setSelectedIds] = useState(new Set());
@@ -63,29 +77,74 @@ export default function Expenses() {
   const isCross = CROSS_MUNICIPALITY_ROLES.includes(user?.role);
 
   const { data, isLoading } = useQuery({
-    queryKey: ['expenses', filters],
-    queryFn: () => expenseService.getAll(filters).then((r) => r.data),
+    queryKey: ['expenses', filters, fiscalYear],
+    queryFn: () => expenseService.getAll({ ...filters, ...fiscalYearParam(fiscalYear) }).then((r) => r.data),
     enabled: !showBin,
   });
 
   const { data: summary } = useQuery({
-    queryKey: ['expense-summary', filters.barangay],
-    queryFn: () => expenseService.getSummary(filters.barangay ? { barangay: filters.barangay } : undefined).then((r) => r.data.data),
+    queryKey: ['expense-summary', filters.barangay, fiscalYear],
+    queryFn: () => expenseService.getSummary({
+      ...(filters.barangay ? { barangay: filters.barangay } : {}),
+      ...fiscalYearParam(fiscalYear),
+    }).then((r) => r.data.data),
   });
+
+  /*
+   * The fiscal year of the expense being recorded: its transaction date's year, or this year until a
+   * date is entered. Only that year's budgets and programmes are offered (panel item 5) — the server
+   * refuses any other year's too.
+   */
+  const formYear = yearOfDateInput(form.transactionDate) || currentFiscalYear();
 
   // Approved budgets the caller may charge: a barangay officer's list holds only their own
   // barangay's allocation, so the server's rule shows up as the only sensible choice.
   const { data: budgetsData } = useQuery({
-    queryKey: ['budgets-approved'],
-    queryFn: () => budgetService.getAll({ status: 'approved', limit: 100 }).then((r) => r.data.data),
-    enabled: canCreate,
+    queryKey: ['budgets-approved', formYear],
+    queryFn: () => budgetService.getAll({ status: 'approved', fiscalYear: formYear, limit: 100 }).then((r) => r.data.data),
+    enabled: canCreate && showModal,
   });
 
   const { data: programsData } = useQuery({
-    queryKey: ['programs-active'],
-    queryFn: () => programService.getAll({ status: 'ongoing', limit: 100 }).then((r) => r.data.data),
-    enabled: canCreate,
+    queryKey: ['programs-for-expense', formYear],
+    queryFn: () => programService.getAll({
+      approvalStatus: 'approved', status: EXPENSE_PROGRAM_STATUSES, fiscalYear: formYear, limit: 100,
+    }).then((r) => r.data.data),
+    enabled: canCreate && showModal,
   });
+
+  // A changed transaction year drops a budget or programme chosen for the old year.
+  useEffect(() => {
+    setForm((f) => {
+      const budgetOk = !f.budget || (budgetsData || []).some((b) => b._id === f.budget);
+      const programOk = !f.program || (programsData || []).some((p) => p._id === f.program);
+      return budgetOk && programOk ? f : { ...f, budget: budgetOk ? f.budget : '', program: programOk ? f.program : '' };
+    });
+  }, [budgetsData, programsData]);
+
+  const fundedFrom = (program) => program?.budgetRef?._id || program?.budgetRef || null;
+
+  // Choosing a programme charges the budget it is funded from, when that is one the caller may charge.
+  const chooseProgram = (programId) => {
+    const budgetId = fundedFrom((programsData || []).find((p) => p._id === programId));
+    const chargeable = budgetId && (budgetsData || []).some((b) => b._id === budgetId);
+    setForm((f) => ({ ...f, program: programId, ...(chargeable ? { budget: budgetId } : {}) }));
+  };
+
+  /*
+   * And the other way round (panel advice, December 2026): linking a budget fills in the programme
+   * when exactly one approved programme of the year is funded from it. A programme already chosen
+   * from a DIFFERENT budget is cleared, so the expense never names one budget and a programme paid
+   * from another; one with no budget of its own (older programmes) is left as chosen.
+   */
+  const withBudget = (f, budgetId, programs = programsData || []) => {
+    if (!budgetId) return { ...f, budget: '' };
+    const current = programs.find((p) => p._id === f.program);
+    if (current && (!fundedFrom(current) || fundedFrom(current) === budgetId)) return { ...f, budget: budgetId };
+    const funded = programs.filter((p) => fundedFrom(p) === budgetId);
+    return { ...f, budget: budgetId, program: funded.length === 1 ? funded[0]._id : '' };
+  };
+  const chooseBudget = (budgetId) => setForm((f) => withBudget(f, budgetId));
 
   // The barangay filter, for the reviewers who see more than one barangay.
   const ownMunicipality = user?.municipality?._id || user?.municipality;
@@ -103,12 +162,15 @@ export default function Expenses() {
     enabled: showBin && canCreate,
   });
 
-  // A treasurer with exactly one approved allocation — the usual case — gets it pre-selected.
+  // A treasurer with exactly one approved allocation — the usual case — gets it pre-selected, and
+  // with it the programme when only one is funded from it. Waits for the programmes to be known.
   useEffect(() => {
-    if (showModal && !form.budget && isBound && budgetsData?.length === 1) {
-      setForm((f) => ({ ...f, budget: budgetsData[0]._id }));
+    if (showModal && !form.budget && isBound && budgetsData?.length === 1 && programsData) {
+      setForm((f) => withBudget(f, budgetsData[0]._id, programsData));
     }
-  }, [showModal, budgetsData, isBound, form.budget]);
+    // withBudget is recreated each render; the data it reads is in the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showModal, budgetsData, programsData, isBound, form.budget]);
 
   const invalidate = () => refreshAll(queryClient);
   const closeModal = () => { setShowModal(false); setForm(emptyForm()); setProof([]); };
@@ -148,6 +210,29 @@ export default function Expenses() {
     onSuccess: () => { toast.success('Expense permanently deleted'); invalidate(); },
     onError: (e) => toast.error(e.message || 'Permanent delete failed'),
   });
+  const deleteMutation = useMutation({
+    mutationFn: (id) => expenseService.delete(id),
+    onSuccess: () => { toast.success('Expense moved to the recycle bin'); invalidate(); },
+    onError: (e) => toast.error(e.message || 'Could not delete the expense'),
+  });
+
+  /*
+   * Delete on every row for the officers who record expenses (panel item 14). It used to exist only
+   * inside the Open dialog. On an expense that cannot be deleted it says why, and what to do instead.
+   */
+  const handleDelete = async (row) => {
+    if (UNDELETABLE.includes(row.status)) {
+      return confirm.notice({
+        title: 'This expense cannot be deleted',
+        text: row.status === 'approved'
+          ? `${row.referenceNumber} is approved and its amount has been deducted from the budget. An administrator can reverse the approval first; it can then be deleted.`
+          : `${row.referenceNumber} is liquidated and part of an approved liquidation report.`,
+      });
+    }
+    const r = await confirm.archive({ title: 'Move to the recycle bin?', text: `${row.title} can be restored from the recycle bin.`, confirmText: 'Move to recycle bin' });
+    if (r.isConfirmed) deleteMutation.mutate(row._id);
+    return undefined;
+  };
 
   /*
    * \`asDraft\` decides whether the record goes straight into review or is kept back for the author to
@@ -276,17 +361,30 @@ export default function Expenses() {
       key: '_id',
       header: <span className="sr-only">Actions</span>,
       render: (id, row) => (
-        <button
-          type="button"
-          onClick={() => setReviewId(id)}
-          className={`rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
-            canApprove && row.status === 'pending'
-              ? 'bg-green-50 text-green-700 hover:bg-green-100 dark:bg-emerald-500/15 dark:text-emerald-300'
-              : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-200'
-          }`}
-        >
-          {canApprove && row.status === 'pending' ? 'Review' : 'Open'}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setReviewId(id)}
+            className={`rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
+              canApprove && row.status === 'pending'
+                ? 'bg-green-50 text-green-700 hover:bg-green-100 dark:bg-emerald-500/15 dark:text-emerald-300'
+                : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-200'
+            }`}
+          >
+            {canApprove && row.status === 'pending' ? 'Review' : 'Open'}
+          </button>
+          {canCreate && (
+            <button
+              type="button"
+              onClick={() => handleDelete(row)}
+              disabled={deleteMutation.isPending}
+              aria-label={`Delete ${row.title}`}
+              className="flex items-center gap-1 rounded-lg bg-red-50 px-2 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 dark:bg-red-500/15 dark:text-red-300"
+            >
+              <Trash2 size={11} aria-hidden="true" />Delete
+            </button>
+          )}
+        </div>
       ),
     },
   ];
@@ -369,6 +467,8 @@ export default function Expenses() {
             value={filters.search}
             onSearch={(search) => setFilters((f) => ({ ...f, search, page: 1 }))}
           />
+
+          <FiscalYearSelect id="expense-fiscal-year" onChange={() => setFilters((f) => ({ ...f, page: 1 }))} />
 
           <div>
             <label htmlFor="filter-type" className="sr-only">Filter by expense type</label>
@@ -565,13 +665,13 @@ export default function Expenses() {
             id="expense-budget"
             label="Charged to"
             optional
-            hint={isBound
+            hint={`FY ${formYear} budgets — the year of the transaction date. ${isBound
               ? 'Your barangay spends from its own allocation only — never the municipal budget.'
-              : 'A barangay expense is charged to that barangay\'s allocation; a municipality-level one to the municipal budget.'}
+              : 'A barangay expense is charged to that barangay\'s allocation; a municipality-level one to the municipal budget.'}`}
           >
             <select
               value={form.budget}
-              onChange={(e) => setForm({ ...form, budget: e.target.value })}
+              onChange={(e) => chooseBudget(e.target.value)}
               className={control}
             >
               <option value="">No budget linked</option>
@@ -587,17 +687,21 @@ export default function Expenses() {
             id="expense-program"
             label="Program"
             optional
-            hint="The program's category is checked against the budget's per-category cap."
+            hint={`Approved FY ${formYear} programs. Choosing one charges the budget it is funded from, and a budget funding only one program fills it in. Its category is checked against that budget's per-category cap.`}
           >
             <select
               value={form.program}
-              onChange={(e) => setForm({ ...form, program: e.target.value })}
+              onChange={(e) => chooseProgram(e.target.value)}
               className={control}
             >
               <option value="">No program linked</option>
-              {(programsData || []).map((p) => <option key={p._id} value={p._id}>{p.title}</option>)}
+              {(programsData || []).map((p) => <option key={p._id} value={p._id}>{p.title}{p.barangay?.name ? ` — ${p.barangay.name}` : ''}</option>)}
             </select>
           </Field>
+          {/* Outside the Field: it labels its one child, and a second child would detach the label. */}
+          {programsData && programsData.length === 0 && (
+            <p className="field-hint -mt-2">No approved program for FY {formYear} yet. A program must be approved before expenses are recorded against it.</p>
+          )}
 
           <Field id="expense-description" label="Description and purpose" optional>
             <textarea

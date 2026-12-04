@@ -6,7 +6,6 @@ import { z } from 'zod';
 import { useEffect } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { programService } from '../../services/programService';
-import { budgetService } from '../../services/budgetService';
 import ComboInput from '../../components/shared/ComboInput';
 import { PROGRAM_CATEGORIES } from '../../utils/constants';
 import { toast } from '../../components/ui/toaster';
@@ -33,7 +32,6 @@ const schema = z.object({
   implementationDate: z.string().optional(),
   targetParticipants: z.coerce.number({ invalid_type_error: 'Enter a number' }).min(1, 'Target participants required'),
   actualParticipants: z.coerce.number({ invalid_type_error: 'Enter a number' }).min(0, 'Cannot be negative').optional(),
-  budgetRef: z.string().optional(),
   isPublic: z.boolean().optional(),
 }).refine((d) => !d.startDate || !d.endDate || new Date(d.endDate) > new Date(d.startDate), {
   message: 'End date must be after start date',
@@ -53,11 +51,6 @@ export default function ProgramEdit() {
     queryFn: () => programService.getById(id).then((r) => r.data.data),
   });
 
-  const { data: budgetsData } = useQuery({
-    queryKey: ['budgets-approved-for-program'],
-    queryFn: () => budgetService.getAll({ status: 'approved', limit: 100 }).then((r) => r.data.data),
-  });
-
   const {
     register,
     handleSubmit,
@@ -73,7 +66,6 @@ export default function ProgramEdit() {
         startDate: program.startDate?.slice(0, 10),
         endDate: program.endDate?.slice(0, 10),
         implementationDate: program.implementationDate?.slice(0, 10) || '',
-        budgetRef: program.budgetRef?._id || program.budgetRef || '',
       });
     }
   }, [program, reset]);
@@ -85,7 +77,10 @@ export default function ProgramEdit() {
       refreshAll(queryClient);
       navigate(`/programs/${id}`);
     },
-    onError: (e) => toast.error(e.message || 'Failed to update program'),
+    // A refused category or funding change is explained in a dialog, as on the create form.
+    onError: (e) => (e.status === 400
+      ? confirm.notice({ title: 'This change cannot be saved', text: e.message, icon: 'warning' })
+      : toast.error(e.message || 'Failed to update program')),
   });
 
   const onSubmit = async (data) => {
@@ -102,6 +97,7 @@ export default function ProgramEdit() {
   };
 
   if (isLoading) return <PageLoader />;
+  const isApproved = program?.approvalStatus === 'approved';
 
   // The query can resolve to nothing — a deleted program, or an id typed by hand. This
   // previously rendered the full form bound to `undefined`: every field blank, and saving it
@@ -164,21 +160,26 @@ export default function ProgramEdit() {
                   {...register('category')}
                   options={PROGRAM_CATEGORIES}
                   placeholder="Select or type a category..."
+                  readOnly={isApproved}
                 />
               </Field>
 
-              <Field
-                id="budgetRef"
-                label="Linked Budget"
-                optional
-                error={errors.budgetRef}
-                hint="Only approved budgets can be linked."
-              >
-                <select {...register('budgetRef')} className={control}>
-                  <option value="">No budget linked</option>
-                  {(budgetsData || []).map((b) => <option key={b._id} value={b._id}>{b.title} — FY {b.fiscalYear}</option>)}
-                </select>
-              </Field>
+              {/*
+                * The budget is not chosen here (December 2026): it is the fiscal year's budget, set
+                * when the program was created. A new category is checked against that budget's
+                * allocations on save. Once approved, both are fixed — the money is committed.
+                */}
+              <div>
+                <p className="form-label">Linked Budget</p>
+                <p className="mt-1 rounded-xl border border-gray-200 bg-gray-50 p-3 text-sm text-gray-800 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
+                  {program.budgetRef
+                    ? <>{program.budgetRef.title} <span className="text-gray-500 dark:text-gray-400">— FY {program.budgetRef.fiscalYear}</span></>
+                    : "No budget linked. Choosing a category links the fiscal year's budget on save."}
+                </p>
+                <p className="field-hint">
+                  {isApproved ? 'Approved: its budget and category are fixed.' : 'A category must be one this budget allocates money to.'}
+                </p>
+              </div>
             </div>
           </div>
         </section>

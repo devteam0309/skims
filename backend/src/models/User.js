@@ -83,6 +83,13 @@ const userSchema = new mongoose.Schema(
     municipality: { type: mongoose.Schema.Types.ObjectId, ref: 'Municipality' },
     barangay: { type: mongoose.Schema.Types.ObjectId, ref: 'Barangay' },
     contactNumber: { type: String, trim: true },
+    /*
+     * The official title printed under this person's name where they sign a generated report or
+     * budget proposal — "SK Federation President", "SK Chairperson". Optional: without it the role's
+     * own name is printed. It is a printed title only; who signs is decided by role and seat
+     * (utils/signatories.js), never by what this field says.
+     */
+    position: { type: String, trim: true, maxlength: 100 },
     avatar: { type: String, default: null },
     isActive: { type: Boolean, default: true },
     isApproved: { type: Boolean, default: false },

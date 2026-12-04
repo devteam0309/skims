@@ -8,6 +8,9 @@ import {
 import { programService } from '../../services/programService';
 import StatusBadge from '../../components/shared/StatusBadge';
 import SearchInput from '../../components/shared/SearchInput';
+import FiscalYearSelect from '../../components/shared/FiscalYearSelect';
+import useFiscalYearStore from '../../store/fiscalYearStore';
+import { fiscalYearParam } from '../../utils/fiscalYear';
 import { PaginationBtn } from '../../components/shared/DataTable';
 import { formatCurrency, formatDate } from '../../utils/formatters';
 import { PROGRAM_CATEGORIES, PROGRAM_EDITORS, BARANGAY_BOUND_ROLES } from '../../utils/constants';
@@ -32,19 +35,22 @@ export default function Programs() {
   // before the behaviour was extracted for the funds pages; keeping it meant two implementations
   // of the same 300ms pause, and only one of them gained the clear button.
 
+  // One fiscal year at a time, shared with the other modules (December 2026 panel round).
+  const fiscalYear = useFiscalYearStore((s) => s.fiscalYear);
   const { data, isLoading } = useQuery({
-    queryKey: ['programs', filters],
-    queryFn: () => programService.getAll(filters).then((r) => r.data),
+    queryKey: ['programs', filters, fiscalYear],
+    queryFn: () => programService.getAll({ ...filters, ...fiscalYearParam(fiscalYear) }).then((r) => r.data),
   });
 
   // Server-side aggregated counts — independent of the current page / active filters
   const { data: stats } = useQuery({
     // Keyed on municipality so the headline count matches the list an admin is actually looking
     // at; otherwise filtering to Mogpog left a province-wide total above Mogpog's programs.
-    queryKey: ['program-stats', filters.municipality],
-    queryFn: () => programService.getStats(
-      filters.municipality ? { municipality: filters.municipality } : undefined
-    ).then((r) => r.data.data),
+    queryKey: ['program-stats', filters.municipality, fiscalYear],
+    queryFn: () => programService.getStats({
+      ...(filters.municipality ? { municipality: filters.municipality } : {}),
+      ...fiscalYearParam(fiscalYear),
+    }).then((r) => r.data.data),
   });
   const statusCounts = Object.fromEntries((stats?.byStatus || []).map((s) => [s._id, s.count]));
 
@@ -116,9 +122,11 @@ export default function Programs() {
    * filters the table below to it. A barangay officer has one barangay and gets no panel.
    */
   const { data: barangaySummary } = useQuery({
-    queryKey: ['program-barangay-summary', filters.municipality],
-    queryFn: () => programService.getBarangaySummary(filters.municipality ? { municipality: filters.municipality } : undefined)
-      .then((r) => r.data.data),
+    queryKey: ['program-barangay-summary', filters.municipality, fiscalYear],
+    queryFn: () => programService.getBarangaySummary({
+      ...(filters.municipality ? { municipality: filters.municipality } : {}),
+      ...fiscalYearParam(fiscalYear),
+    }).then((r) => r.data.data),
     enabled: !isBarangayBound,
   });
 
@@ -186,6 +194,8 @@ export default function Programs() {
             value={filters.search}
             onSearch={(search) => setFilters((f) => ({ ...f, search, page: 1 }))}
           />
+
+          <FiscalYearSelect id="program-fiscal-year" onChange={() => setFilters((f) => ({ ...f, page: 1 }))} />
 
           {/* Selects previously had no accessible name at all — a screen reader announced only
               the current value, giving no clue what it filtered. */}
@@ -430,6 +440,10 @@ export default function Programs() {
                             <StatusBadge status={program.approvalStatus} />
                           )}
                         </div>
+                        {/* Why it was rejected, in the list as well as on the programme (panel item 3). */}
+                        {program.approvalStatus === 'rejected' && program.rejectionReason && (
+                          <p className="meta-text mt-1 max-w-[16rem] whitespace-normal">{program.rejectionReason}</p>
+                        )}
                       </td>
                       <td className="whitespace-nowrap text-xs">
                         {formatDate(program.startDate)}

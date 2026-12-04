@@ -1,13 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Plus, Paperclip, Trash2 } from 'lucide-react';
-import { liquidationService, budgetService, expenseService } from '../../services/budgetService';
+import { liquidationService, expenseService } from '../../services/budgetService';
 import { programService } from '../../services/programService';
 import { documentService } from '../../services/documentService';
 import DataTable from '../../components/shared/DataTable';
 import StatusBadge from '../../components/shared/StatusBadge';
 import Modal from '../../components/shared/Modal';
 import SearchInput from '../../components/shared/SearchInput';
+import FiscalYearSelect from '../../components/shared/FiscalYearSelect';
+import useFiscalYearStore from '../../store/fiscalYearStore';
+import { fiscalYearParam, currentFiscalYear } from '../../utils/fiscalYear';
+import { refreshAll } from '../../utils/queryRefresh';
 import RecycleBinTable from '../../components/shared/RecycleBinTable';
 import { ProofPicker, appendProof } from '../../components/shared/Attachments';
 import LiquidationReview from '../../components/finance/LiquidationReview';
@@ -20,8 +24,13 @@ import { confirm } from '../../utils/confirm';
 import { FINANCE_EDITORS, FINANCE_APPROVERS, BARANGAY_BOUND_ROLES, PROOF_TYPES } from '../../utils/constants';
 
 // supportingDocuments holds ids of documents ALREADY in Document Management; expenses the ids of
-// approved expenses this report accounts for.
-const EMPTY_FORM = { title: '', program: '', budget: '', totalAmount: '', liquidatedAmount: '', dueDate: '', remarks: '', supportingDocuments: [], expenses: [] };
+// approved expenses this report accounts for. The budget is the programme's own (December 2026):
+// the server links it from the programme, so the form no longer asks for one.
+const EMPTY_FORM = { title: '', program: '', totalAmount: '', liquidatedAmount: '', dueDate: '', remarks: '', supportingDocuments: [], expenses: [] };
+
+// Reports a reviewer has not decided, and the author's own drafts, can be deleted; a report under
+// review or approved cannot (the server refuses it too).
+const DELETABLE = ['draft', 'returned', 'rejected'];
 
 const STATUS_FILTERS = ['', 'draft', 'submitted', 'returned', 'approved', 'rejected'];
 
@@ -38,8 +47,15 @@ export default function Liquidations() {
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
   const [filters, setFilters] = useState({ page: 1, limit: 10, status: '', search: '' });
+  const fiscalYear = useFiscalYearStore((s) => s.fiscalYear);
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
+  /*
+   * A new report is for one of THIS fiscal year's programmes. Last year's were offered too until the
+   * panel asked that budgets whose fiscal year has passed be hidden (December 2026), so a programme —
+   * and the budget it brings with it — from a closed year is no longer offered.
+   */
+  const formYear = currentFiscalYear();
   const [proof, setProof] = useState([]);
   const [reviewId, setReviewId] = useState(null);
   const [showBin, setShowBin] = useState(false);
@@ -60,30 +76,42 @@ export default function Liquidations() {
     enabled: showModal,
   });
 
-  // Approved expenses not yet liquidated: what a report can account for.
+  // The approved expenses of the chosen programme not yet liquidated: what the report accounts for.
   const { data: expenseOptions } = useQuery({
-    queryKey: ['expenses', 'for-liquidation'],
-    queryFn: () => expenseService.getAll({ status: 'approved', limit: 100 }).then((r) => r.data.data),
-    enabled: showModal,
+    queryKey: ['expenses', 'for-liquidation', form.program],
+    queryFn: () => expenseService.getAll({ status: 'approved', program: form.program, limit: 100 }).then((r) => r.data.data),
+    enabled: showModal && Boolean(form.program),
   });
 
   const { data, isLoading } = useQuery({
-    queryKey: ['liquidations', filters],
-    queryFn: () => liquidationService.getAll(filters).then((r) => r.data),
+    queryKey: ['liquidations', filters, fiscalYear],
+    queryFn: () => liquidationService.getAll({ ...filters, ...fiscalYearParam(fiscalYear) }).then((r) => r.data),
     enabled: !showBin,
   });
 
-  const { data: budgetsData } = useQuery({
-    queryKey: ['budgets-approved'],
-    queryFn: () => budgetService.getAll({ status: 'approved', limit: 100 }).then((r) => r.data.data),
-    enabled: showModal,
-  });
-
+  // Approved programmes of the chosen fiscal year — a report liquidates money a programme was given.
   const { data: programsData } = useQuery({
-    queryKey: ['programs-for-liquidation'],
-    queryFn: () => programService.getAll({ limit: 100 }).then((r) => r.data.data),
+    queryKey: ['programs-for-liquidation', formYear],
+    queryFn: () => programService.getAll({ approvalStatus: 'approved', fiscalYear: formYear, limit: 100 }).then((r) => r.data.data),
     enabled: showModal,
   });
+  const chosenProgram = (programsData || []).find((p) => p._id === form.program) || null;
+
+  /*
+   * Panel item 8: the amounts fill themselves from the programme. Choosing it ticks its approved
+   * expenses; the total is the programme's budget and the liquidated amount the expenses ticked.
+   */
+  useEffect(() => {
+    if (!expenseOptions || !form.program) return;
+    setForm((f) => (f.program === form.program ? { ...f, expenses: expenseOptions.map((e) => e._id) } : f));
+  }, [expenseOptions, form.program]);
+  const tickedTotal = (expenseOptions || []).filter((e) => form.expenses.includes(e._id)).reduce((s, e) => s + (e.amount || 0), 0);
+  const totalFromProgram = (chosenProgram?.budget || 0) > 0;
+  const liquidatedFromExpenses = form.expenses.length > 0;
+  const totalAmount = totalFromProgram ? chosenProgram.budget : form.totalAmount;
+  const liquidatedAmount = liquidatedFromExpenses ? tickedTotal : form.liquidatedAmount;
+
+  const chooseProgram = (id) => setForm((f) => ({ ...f, program: id, expenses: [], totalAmount: '', liquidatedAmount: '' }));
 
   const { data: binData, isLoading: binLoading } = useQuery({
     queryKey: ['liquidations', 'recycle-bin', binPage],
@@ -92,7 +120,32 @@ export default function Liquidations() {
   });
 
   const closeModal = () => { setShowModal(false); setForm(EMPTY_FORM); setProof([]); };
-  const invalidate = () => queryClient.invalidateQueries(['liquidations']);
+  // refreshAll, not the array form of invalidateQueries, which TanStack v5 reads as "every query".
+  const invalidate = () => refreshAll(queryClient);
+
+  const deleteMutation = useMutation({
+    mutationFn: (id) => liquidationService.delete(id),
+    onSuccess: () => { toast.success('Report moved to the recycle bin'); invalidate(); },
+    onError: (e) => toast.error(e.message || 'Could not delete the report'),
+  });
+
+  /*
+   * Delete is on every row for the officers who record liquidations (panel item 14) — and explains
+   * itself on a report it cannot remove, rather than being missing from it.
+   */
+  const handleDelete = async (row) => {
+    if (!DELETABLE.includes(row.status)) {
+      return confirm.notice({
+        title: 'This report cannot be deleted',
+        text: row.status === 'approved'
+          ? `${row.referenceNumber} is approved: its expenses are marked liquidated, and it is part of the audit trail.`
+          : `${row.referenceNumber} is with the reviewer. It can be deleted once it is returned or rejected.`,
+      });
+    }
+    const r = await confirm.archive({ title: 'Move to the recycle bin?', text: `${row.title} can be restored from the recycle bin.`, confirmText: 'Move to recycle bin' });
+    if (r.isConfirmed) deleteMutation.mutate(row._id);
+    return undefined;
+  };
 
   const createMutation = useMutation({
     mutationFn: (values) => liquidationService.create(appendProof(toFormData(values), proof, 'documents', PROOF_TYPES)),
@@ -117,8 +170,8 @@ export default function Liquidations() {
   const handleCreate = async () => {
     if (!form.title.trim()) return toast.error('Title is required');
     if (!form.program) return toast.error('Please select a program');
-    if (!form.totalAmount || parseFloat(form.totalAmount) <= 0) return toast.error('Total amount must be greater than zero');
-    if (form.liquidatedAmount && parseFloat(form.liquidatedAmount) > parseFloat(form.totalAmount)) {
+    if (!totalAmount || parseFloat(totalAmount) <= 0) return toast.error('Total amount must be greater than zero');
+    if (liquidatedAmount && parseFloat(liquidatedAmount) > parseFloat(totalAmount)) {
       return toast.error('Liquidated amount cannot exceed total amount');
     }
     // The same rule the server applies: a report is the evidence that money was spent.
@@ -127,9 +180,9 @@ export default function Liquidations() {
     }
     const result = await confirm.financial({
       title: 'Create Liquidation Report?',
-      text: `Total amount: ${formatCurrency(parseFloat(form.totalAmount))}, with ${proof.length + form.supportingDocuments.length} supporting document(s).`,
+      text: `Total amount: ${formatCurrency(parseFloat(totalAmount))}, with ${proof.length + form.supportingDocuments.length} supporting document(s).`,
     });
-    if (result.isConfirmed) createMutation.mutate(form);
+    if (result.isConfirmed) createMutation.mutate({ ...form, totalAmount, liquidatedAmount });
   };
 
   const toggleIn = (key, id) => setForm((f) => ({
@@ -202,11 +255,23 @@ export default function Liquidations() {
         ) : formatDate(v);
       },
     },
-    { key: 'status', header: 'Status', render: (v) => <StatusBadge status={v} /> },
+    {
+      key: 'status',
+      header: 'Status',
+      // A returned or rejected report carries its reason with it, as expenses do.
+      render: (v, row) => (
+        <div>
+          <StatusBadge status={v} />
+          {v === 'returned' && row.returnReason && <p className="meta-text mt-1 max-w-[16rem] whitespace-normal">{row.returnReason}</p>}
+          {v === 'rejected' && row.rejectionReason && <p className="meta-text mt-1 max-w-[16rem] whitespace-normal">{row.rejectionReason}</p>}
+        </div>
+      ),
+    },
     {
       key: '_id',
       header: <span className="sr-only">Actions</span>,
       render: (id, row) => (
+        <div className="flex flex-wrap gap-2">
         <button
           type="button"
           onClick={() => setReviewId(id)}
@@ -218,6 +283,18 @@ export default function Liquidations() {
         >
           {canApprove && ['submitted', 'under_review'].includes(row.status) ? 'Review' : 'Open'}
         </button>
+        {canCreate && (
+          <button
+            type="button"
+            onClick={() => handleDelete(row)}
+            disabled={deleteMutation.isPending}
+            aria-label={`Delete ${row.title}`}
+            className="flex items-center gap-1 rounded-lg bg-red-50 px-2 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 dark:bg-red-500/15 dark:text-red-300"
+          >
+            <Trash2 size={11} aria-hidden="true" />Delete
+          </button>
+        )}
+        </div>
       ),
     },
   ];
@@ -293,6 +370,7 @@ export default function Liquidations() {
           value={filters.search}
           onSearch={(search) => setFilters((f) => ({ ...f, search, page: 1 }))}
         />
+        <FiscalYearSelect id="liquidation-fiscal-year" onChange={() => setFilters((f) => ({ ...f, page: 1 }))} />
 
         <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
           {STATUS_FILTERS.map((s) => {
@@ -376,52 +454,73 @@ export default function Liquidations() {
             />
           </Field>
 
-          <Field id="liq-program" label="Program" required>
-            <select value={form.program} onChange={(e) => setForm({ ...form, program: e.target.value })} className={control}>
-              <option value="">Select program...</option>
-              {(programsData || []).map((p) => <option key={p._id} value={p._id}>{p.title}{p.barangay?.name ? ` — ${p.barangay.name}` : ''}</option>)}
-            </select>
-          </Field>
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Field id="liq-year" label="Fiscal Year" hint="This year's programs only.">
+              <input value={`FY ${formYear}`} readOnly className={`${control} bg-gray-50 dark:bg-gray-900`} />
+            </Field>
+            <div className="sm:col-span-2">
+              <Field id="liq-program" label="Program" required hint="Approved programs of the fiscal year.">
+                <select value={form.program} onChange={(e) => chooseProgram(e.target.value)} className={control}>
+                  <option value="">Select program...</option>
+                  {(programsData || []).map((p) => <option key={p._id} value={p._id}>{p.title}{p.barangay?.name ? ` — ${p.barangay.name}` : ''}</option>)}
+                </select>
+              </Field>
+            </div>
+          </div>
 
-          <Field id="liq-budget" label="Linked Budget" optional>
-            <select value={form.budget} onChange={(e) => setForm({ ...form, budget: e.target.value })} className={control}>
-              <option value="">No budget linked</option>
-              {(budgetsData || []).map((b) => (
-                <option key={b._id} value={b._id}>{b.title} — FY {b.fiscalYear} · {b.barangay?.name ? `Barangay ${b.barangay.name}` : 'Municipal'}</option>
-              ))}
-            </select>
-          </Field>
+          {/* The programme's own budget — connected, not chosen (panel item 8). */}
+          <div>
+            <p className="form-label">Linked Budget</p>
+            <p data-testid="liq-linked-budget" className="mt-1 rounded-xl border border-gray-200 bg-gray-50 p-3 text-sm text-gray-800 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
+              {!chosenProgram && 'Choose a program — its budget is linked automatically.'}
+              {chosenProgram && (chosenProgram.budgetRef
+                ? <>{chosenProgram.budgetRef.title} <span className="text-gray-500 dark:text-gray-400">— FY {chosenProgram.budgetRef.fiscalYear}</span></>
+                : 'This program has no budget linked.')}
+            </p>
+          </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field id="liq-total" label="Total Amount (₱)" required>
+            <Field
+              id="liq-total"
+              label="Total Amount (₱)"
+              required
+              hint={totalFromProgram ? 'The program\'s budget.' : 'The program has no amount recorded; enter the amount released.'}
+            >
               <input
                 type="number"
                 min="0"
                 step="0.01"
-                value={form.totalAmount}
+                value={totalAmount}
+                readOnly={totalFromProgram}
                 onChange={(e) => setForm({ ...form, totalAmount: e.target.value })}
                 placeholder="0.00"
-                className={`${control} numeric`}
+                className={`${control} numeric ${totalFromProgram ? 'bg-gray-50 dark:bg-gray-900' : ''}`}
               />
             </Field>
-            <Field id="liq-liquidated" label="Liquidated Amount (₱)" optional hint="Cannot exceed the total.">
+            <Field
+              id="liq-liquidated"
+              label="Liquidated Amount (₱)"
+              optional
+              hint={liquidatedFromExpenses ? 'The total of the expenses ticked below.' : 'Cannot exceed the total.'}
+            >
               <input
                 type="number"
                 min="0"
                 step="0.01"
-                value={form.liquidatedAmount}
+                value={liquidatedAmount}
+                readOnly={liquidatedFromExpenses}
                 onChange={(e) => setForm({ ...form, liquidatedAmount: e.target.value })}
                 placeholder="0.00"
-                className={`${control} numeric`}
+                className={`${control} numeric ${liquidatedFromExpenses ? 'bg-gray-50 dark:bg-gray-900' : ''}`}
               />
             </Field>
           </div>
 
-          {form.totalAmount > 0 && (
+          {totalAmount > 0 && (
             <p className="meta-text">
               Unliquidated:{' '}
               <span className="numeric font-medium text-gray-700 dark:text-gray-300">
-                {formatCurrency(Math.max(0, parseFloat(form.totalAmount || 0) - parseFloat(form.liquidatedAmount || 0)))}
+                {formatCurrency(Math.max(0, parseFloat(totalAmount || 0) - parseFloat(liquidatedAmount || 0)))}
               </span>
             </p>
           )}
@@ -450,7 +549,7 @@ export default function Liquidations() {
             * Approved expenses this report accounts for. Approving the report marks them liquidated —
             * the deduction already happened when each expense was approved, so nothing is deducted twice.
             */}
-          <Field id="liq-expenses" label="Expenses accounted for" optional hint="Approved expenses only. Each can belong to one report.">
+          <Field id="liq-expenses" label="Expenses accounted for" optional hint="The program's approved expenses, all ticked. Each can belong to one report.">
             {expenseOptions?.length ? (
               <div className="mt-1 max-h-40 space-y-1 overflow-y-auto rounded-xl border border-gray-200 p-2 dark:border-gray-600">
                 {expenseOptions.map((e) => (
@@ -464,7 +563,7 @@ export default function Liquidations() {
                 ))}
               </div>
             ) : (
-              <p className="field-hint mt-1">No approved expenses waiting to be liquidated.</p>
+              <p className="field-hint mt-1">{form.program ? 'This program has no approved expenses waiting to be liquidated.' : 'Choose a program to list its approved expenses.'}</p>
             )}
           </Field>
 

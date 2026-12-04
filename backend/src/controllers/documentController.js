@@ -3,6 +3,7 @@ const Document = require('../models/Document');
 const Program = require('../models/Program');
 const AuditLog = require('../models/AuditLog');
 const { successResponse, errorResponse, paginatedResponse, parsePagination } = require('../utils/apiResponse');
+const { parseFiscalYear, andClause, documentYearClause } = require('../utils/fiscalYear');
 const { normalizeLabel } = require('../utils/labels');
 const { escapeRegex } = require('../utils/regex');
 const { CROSS_MUNICIPALITY_READ, ADMINS, DOC_EDITORS } = require('../constants/roles');
@@ -86,6 +87,10 @@ exports.getDocuments = asyncHandler(async (req, res) => {
     const rx = { $regex: escapeRegex(search), $options: 'i' };
     filter.$or = [{ title: rx }, { description: rx }, { tags: rx }];
   }
+
+  // A document's fiscal year is the one given at upload, else the year it was uploaded.
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  if (fiscalYear) andClause(filter, documentYearClause(fiscalYear));
 
   // Municipality and barangay from the account, via the shared helper. `{ $in: [] }` — match
   // nothing — for an account with no municipality, never a dropped key.

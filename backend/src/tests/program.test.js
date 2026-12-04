@@ -1,7 +1,19 @@
 const request = require('supertest');
 const app = require('../app');
 const { connect, disconnect, clearDB } = require('./setup');
-const { createUser, authHeader } = require('./helpers');
+const { createUser: baseCreateUser, fundPrograms, authHeader } = require('./helpers');
+
+/*
+ * Since December 2026 a programme is funded from its fiscal year's approved budget, in a category
+ * that budget allocates to. Every account this suite creates works in a municipality that has one,
+ * so the programme rules below are tested on their own; the funding rule has its own suite
+ * (panelRound2026-12.test.js).
+ */
+const createUser = async (overrides) => {
+  const created = await baseCreateUser(overrides);
+  await fundPrograms(created.municipalityId);
+  return created;
+};
 
 beforeAll(connect);
 afterAll(disconnect);

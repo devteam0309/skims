@@ -17,6 +17,13 @@ const { checkBarangay, barangayErrorMessage } = require('../utils/barangay');
 const { budgetTotalsStages, municipalBudgetAvailability, peso } = require('../utils/budgetTotals');
 const { withTransaction, sessionOpts, httpError } = require('../utils/transaction');
 const { escapeRegex } = require('../utils/regex');
+const { parseFiscalYear, yearRange } = require('../utils/fiscalYear');
+const { normalizeLabel } = require('../utils/labels');
+const { notifyCreatorAndChair } = require('../services/notificationService');
+const { proposalSignatories } = require('../utils/signatories');
+const {
+  pdfPHP, label, dateText, startPdf, sectionHeading, drawTable, keyValues, signatureBlock, finishPdf,
+} = require('../utils/pdfReport');
 
 const MAX_LIMIT = 100;
 
@@ -90,8 +97,9 @@ const applyLevel = (filter, level) => {
 exports.getBudgets = asyncHandler(async (req, res) => {
   const { municipality, fiscalYear, status, search, barangay, level } = req.query;
   const filter = { deletedAt: null };
-  if (municipality && CROSS_MUNICIPALITY_READ.includes(req.user.role)) filter.municipality = municipality;
-  if (fiscalYear) filter.fiscalYear = parseInt(fiscalYear);
+  if (municipality && CROSS_MUNICIPALITY_READ.includes(req.user.role)) filter.municipality = objectIdOf(municipality) || { $in: [] };
+  const year = parseFiscalYear(fiscalYear);
+  if (year) filter.fiscalYear = year;
   if (status) filter.status = status;
   /*
    * Title, notes, the fiscal year when the term is a year, and the barangay's NAME — so a municipal
@@ -121,6 +129,7 @@ exports.getBudgets = asyncHandler(async (req, res) => {
       .populate('barangay', 'name')
       .populate('createdBy', 'firstName lastName')
       .populate('approvedBy', 'firstName lastName')
+      .populate('rejectedBy', 'firstName lastName')
       .sort({ fiscalYear: -1, barangay: 1, createdAt: -1 })
       .skip(skip)
       .limit(safeLimit),
@@ -134,7 +143,8 @@ exports.getBudget = asyncHandler(async (req, res) => {
     .populate('municipality', 'name code')
     .populate('barangay', 'name')
     .populate('createdBy', 'firstName lastName')
-    .populate('approvedBy', 'firstName lastName');
+    .populate('approvedBy', 'firstName lastName')
+    .populate('rejectedBy', 'firstName lastName');
   if (!budget || budget.deletedAt) return errorResponse(res, 404, 'Budget not found');
   if (readScopeViolation(budget, req.user, BUDGET_SCOPE)) return errorResponse(res, 403, 'Not authorized to view this budget');
   successResponse(res, 200, 'Budget', budget);
@@ -224,7 +234,7 @@ exports.submitBudget = asyncHandler(async (req, res) => {
   // Atomic on the expected state, so two clicks cannot both submit it.
   const submitted = await Budget.findOneAndUpdate(
     { _id: req.params.id, status: 'draft', deletedAt: null },
-    { status: 'pending_approval' },
+    { status: 'pending_approval', submittedAt: new Date() },
     { new: true }
   );
   if (!submitted) return errorResponse(res, 400, 'Only draft budgets can be submitted');
@@ -287,6 +297,12 @@ exports.approveBudget = asyncHandler(async (req, res) => {
   User.findById(budget.createdBy).select('email firstName').then((creator) => {
     if (creator) emailService.sendBudgetApproved(creator, approved).catch(() => {});
   }).catch(() => {});
+  await notifyCreatorAndChair(budget, {
+    type: 'approval_granted',
+    title: 'Budget Approved',
+    message: `Budget "${budget.title}" (FY ${budget.fiscalYear}) was approved.`,
+    link: '/budgets',
+  });
 
   successResponse(res, 200, 'Budget approved', approved);
 });
@@ -298,9 +314,13 @@ exports.rejectBudget = asyncHandler(async (req, res) => {
   if (!budget) return errorResponse(res, 404, 'Budget not found');
   if (writeScopeViolation(budget, req.user, BUDGET_SCOPE)) return errorResponse(res, 403, 'Not authorized to reject this budget');
 
+  /*
+   * The reason is kept in `rejectionReason` alone. It used to be written over `notes` as well, which
+   * destroyed whatever the treasurer had written there — and reopening then blanked notes entirely.
+   */
   const rejected = await Budget.findOneAndUpdate(
     { _id: req.params.id, status: 'pending_approval', deletedAt: null },
-    { status: 'rejected', rejectionReason: reason, notes: reason },
+    { status: 'rejected', rejectionReason: reason, rejectedBy: req.user._id, rejectedAt: new Date() },
     { new: true }
   );
   if (!rejected) return errorResponse(res, 400, 'Only pending budgets can be rejected');
@@ -309,6 +329,14 @@ exports.rejectBudget = asyncHandler(async (req, res) => {
   User.findById(budget.createdBy).select('email firstName').then((creator) => {
     if (creator) emailService.sendBudgetRejected(creator, budget, reason).catch(() => {});
   }).catch(() => {});
+  // In the app too — the email was the only place the reason went, so the panel never saw it.
+  await notifyCreatorAndChair(budget, {
+    type: 'approval_rejected',
+    title: 'Budget Rejected',
+    message: `Budget "${budget.title}" (FY ${budget.fiscalYear}) was rejected: ${reason}`,
+    link: '/budgets',
+    priority: 'high',
+  });
 
   successResponse(res, 200, 'Budget rejected', rejected);
 });
@@ -319,7 +347,7 @@ exports.reopenBudget = asyncHandler(async (req, res) => {
   if (writeScopeViolation(budget, req.user, BUDGET_SCOPE)) return errorResponse(res, 403, 'Not authorized to reopen this budget');
   const reopened = await Budget.findOneAndUpdate(
     { _id: req.params.id, status: 'rejected', deletedAt: null },
-    { status: 'draft', notes: '' },
+    { status: 'draft' },
     { new: true }
   );
   if (!reopened) return errorResponse(res, 400, 'Only rejected budgets can be reopened');
@@ -435,7 +463,8 @@ exports.getBudgetSummary = asyncHandler(async (req, res) => {
   if (CROSS_MUNICIPALITY_READ.includes(req.user.role) && municipalityId) {
     filter.municipality = objectIdOf(municipalityId) || { $in: [] };
   }
-  if (fiscalYear) filter.fiscalYear = parseInt(fiscalYear);
+  const year = parseFiscalYear(fiscalYear);
+  if (year) filter.fiscalYear = year;
   applyReadScope(filter, req.user, { ...BUDGET_SCOPE, requestedBarangay: req.query.barangay });
 
   const [row] = await Budget.aggregate([{ $match: filter }, ...budgetTotalsStages()]);
@@ -479,15 +508,15 @@ exports.getBarangayPerformance = asyncHandler(async (req, res) => {
     if (!municipalityId) return errorResponse(res, 403, 'Your account has no municipality');
   }
 
-  const yearStart = new Date(fiscalYear, 0, 1);
-  const yearEnd = new Date(fiscalYear, 11, 31, 23, 59, 59, 999);
+  // UTC year bounds, as everywhere else (utils/fiscalYear.js): the forms store a day as UTC midnight.
+  const { $gte: yearStart, $lt: yearEnd } = yearRange(fiscalYear);
 
   const [municipal, allocations, barangays, expenseRows, liquidationRows] = await Promise.all([
     Budget.findOne({ municipality: municipalityId, fiscalYear, barangay: null, deletedAt: null }).lean(),
     Budget.find({ municipality: municipalityId, fiscalYear, barangay: { $ne: null }, deletedAt: null }).lean(),
     Barangay.find({ municipality: municipalityId, isActive: true }).select('name').collation({ locale: 'en' }).sort({ name: 1 }).lean(),
     Expense.aggregate([
-      { $match: { municipality: municipalityId, deletedAt: null, transactionDate: { $gte: yearStart, $lte: yearEnd } } },
+      { $match: { municipality: municipalityId, deletedAt: null, transactionDate: { $gte: yearStart, $lt: yearEnd } } },
       {
         $group: {
           _id: { barangay: { $ifNull: ['$barangay', null] }, status: '$status' },
@@ -498,7 +527,7 @@ exports.getBarangayPerformance = asyncHandler(async (req, res) => {
       },
     ]),
     Liquidation.aggregate([
-      { $match: { municipality: municipalityId, deletedAt: null, createdAt: { $gte: yearStart, $lte: yearEnd } } },
+      { $match: { municipality: municipalityId, deletedAt: null, createdAt: { $gte: yearStart, $lt: yearEnd } } },
       {
         $group: {
           _id: { barangay: { $ifNull: ['$barangay', null] }, status: '$status' },
@@ -585,4 +614,190 @@ exports.getBarangayPerformance = asyncHandler(async (req, res) => {
       barangaysWithoutBudget: rows.filter((r) => !r.budget).length,
     },
   });
+});
+
+/* ------------------------------------------------------------------------------------------- *
+ * One budget, in detail (December 2026 panel round)
+ *
+ * The panel could not see a budget's category allocations once it was sent for approval: the list
+ * showed "3 allocations" and nothing opened it. A reviewer was approving money without seeing how it
+ * was divided. These two endpoints are the budget's own page and its printable proposal.
+ * ------------------------------------------------------------------------------------------- */
+
+const SPENT = ['approved', 'liquidated'];
+
+const loadReadableBudget = async (req) => {
+  const budget = await Budget.findById(req.params.id)
+    .populate('municipality', 'name')
+    .populate('barangay', 'name')
+    .populate('createdBy', 'firstName lastName role position')
+    .populate('approvedBy', 'firstName lastName role position')
+    .populate('rejectedBy', 'firstName lastName');
+  if (!budget || budget.deletedAt) return { status: 404, message: 'Budget not found' };
+  if (readScopeViolation(budget, req.user, BUDGET_SCOPE)) return { status: 403, message: 'Not authorized to view this budget' };
+  return { budget };
+};
+
+/**
+ * Where a budget's money is: each category allocation with what approved programmes have committed
+ * and approved expenses have spent from it; each programme funded from it; and — for a municipal
+ * budget — each barangay's allocation carved out of it. Tracks the budget by category, programme,
+ * barangay and municipality, as the panel asked.
+ *
+ * Spending is what was actually charged to THIS budget (`chargedBudget`, or `budget` for expenses
+ * approved before the charge was recorded) in an approved or liquidated state. An expense's category
+ * is its programme's; spending with no programme, or in a category the budget does not allocate,
+ * is listed separately rather than dropped.
+ */
+exports.getBudgetBreakdown = asyncHandler(async (req, res) => {
+  const { budget, status, message } = await loadReadableBudget(req);
+  if (!budget) return errorResponse(res, status, message);
+
+  const [programs, spendRows, barangayBudgets] = await Promise.all([
+    Program.find({ budgetRef: budget._id, deletedAt: null })
+      .select('title category barangay budget committedAmount approvalStatus status implementationDate')
+      .populate('barangay', 'name').sort({ category: 1, title: 1 }).lean(),
+    Expense.aggregate([
+      {
+        $match: {
+          deletedAt: null,
+          status: { $in: SPENT },
+          $or: [{ chargedBudget: budget._id }, { chargedBudget: null, budget: budget._id }],
+        },
+      },
+      { $group: { _id: { $ifNull: ['$program', null] }, spent: { $sum: '$amount' }, count: { $sum: 1 } } },
+    ]),
+    budget.barangay
+      ? []
+      : Budget.find({ municipality: budget.municipality._id, fiscalYear: budget.fiscalYear, barangay: { $ne: null }, deletedAt: null })
+        .select('title barangay totalBudget disbursedAmount committedAmount status')
+        .populate('barangay', 'name').lean(),
+  ]);
+
+  // Categories of every programme money was spent through — including ones funded elsewhere.
+  const spentProgramIds = spendRows.map((r) => r._id).filter(Boolean);
+  const spentPrograms = await Program.find({ _id: { $in: spentProgramIds } }).select('category').lean();
+  const categoryOf = new Map(spentPrograms.map((p) => [String(p._id), normalizeLabel(p.category || '')]));
+  const spentByProgram = new Map(spendRows.map((r) => [String(r._id), r.spent]));
+
+  const spentByCategory = new Map();
+  let spentWithoutProgram = 0;
+  for (const r of spendRows) {
+    if (!r._id) { spentWithoutProgram += r.spent; continue; }
+    const key = categoryOf.get(String(r._id)) || '';
+    spentByCategory.set(key, (spentByCategory.get(key) || 0) + r.spent);
+  }
+  const committedByCategory = new Map();
+  for (const p of programs) {
+    if (p.approvalStatus !== 'approved') continue;
+    const key = normalizeLabel(p.category || '');
+    committedByCategory.set(key, (committedByCategory.get(key) || 0) + (p.committedAmount || 0));
+  }
+
+  const allocated = new Set();
+  const categories = (budget.allocations || []).filter((a) => !a.program).map((a) => {
+    const key = normalizeLabel(a.category || '');
+    allocated.add(key);
+    const committed = committedByCategory.get(key) || 0;
+    const spent = spentByCategory.get(key) || 0;
+    return {
+      _id: a._id, category: a.category, description: a.description || '', allocated: a.amount,
+      committed, spent, remaining: a.amount - Math.max(committed, spent),
+      programs: programs.filter((p) => normalizeLabel(p.category || '') === key).length,
+    };
+  });
+  const unallocatedSpending = [...spentByCategory.entries()]
+    .filter(([key]) => !allocated.has(key))
+    .map(([category, spent]) => ({ category: category || 'uncategorised', spent }));
+  if (spentWithoutProgram > 0) unallocatedSpending.push({ category: 'no_program_linked', spent: spentWithoutProgram });
+
+  const allocatedTotal = categories.reduce((s, c) => s + c.allocated, 0);
+  successResponse(res, 200, 'Budget breakdown', {
+    budget,
+    categories,
+    unallocatedSpending,
+    programAllocations: (budget.allocations || []).filter((a) => a.program).map((a) => ({ program: a.program, amount: a.amount, description: a.description || '' })),
+    programs: programs.map((p) => ({ ...p, spent: spentByProgram.get(String(p._id)) || 0 })),
+    barangayAllocations: barangayBudgets.map((b) => ({
+      _id: b._id, title: b.title, barangay: b.barangay, status: b.status, totalBudget: b.totalBudget,
+      disbursedAmount: b.disbursedAmount || 0, committedAmount: b.committedAmount || 0,
+      remaining: (b.totalBudget || 0) - (b.disbursedAmount || 0),
+    })),
+    totals: { allocated: allocatedTotal, unallocated: (budget.totalBudget || 0) - allocatedTotal },
+  });
+});
+
+/**
+ * The budget proposal as a printable PDF (panel item 1): the letterhead, the amounts by category, the
+ * dates, and the signature block — prepared by the treasurer, certified by the chairperson, approved
+ * by the Municipal SK — with their names and positions from their accounts. Anyone who may read the
+ * budget may print it, which includes the SK Chairperson, who is otherwise view-only in finance.
+ *
+ * Inline, so the app can show it before it is saved or printed.
+ */
+exports.getBudgetProposal = asyncHandler(async (req, res) => {
+  const { budget, status, message } = await loadReadableBudget(req);
+  if (!budget) return errorResponse(res, status, message);
+
+  const municipalityName = budget.municipality?.name || '';
+  const barangayName = budget.barangay?.name || null;
+  const level = barangayName ? `Barangay ${barangayName}` : `Municipality of ${municipalityName}`;
+  const signers = await proposalSignatories(budget, req.user);
+
+  const doc = startPdf(
+    res,
+    `budget-proposal-FY${budget.fiscalYear}.pdf`,
+    'SK BUDGET PROPOSAL',
+    `Fiscal Year ${budget.fiscalYear} - ${level}`,
+    {
+      layout: 'portrait',
+      disposition: 'inline',
+      header: [
+        'Republic of the Philippines',
+        'Province of Marinduque',
+        `Municipality of ${municipalityName}`,
+        ...(barangayName ? [`Barangay ${barangayName}`] : []),
+        'SANGGUNIANG KABATAAN',
+      ],
+    }
+  );
+
+  const person = (u) => (u ? `${u.firstName} ${u.lastName}` : '');
+  keyValues(doc, [
+    ['Budget', budget.title],
+    ['Level', barangayName ? `Barangay allocation - ${barangayName}` : 'Municipal SK budget'],
+    ['Total proposed budget', pdfPHP(budget.totalBudget)],
+    ['Status', label(budget.status === 'pending_approval' ? 'awaiting_approval' : budget.status)],
+    ['Date submitted', budget.submittedAt ? dateText(budget.submittedAt) : 'Not yet submitted'],
+    ...(budget.status === 'approved' ? [['Approved', `${dateText(budget.approvedAt)}${budget.approvedBy ? ` by ${person(budget.approvedBy)}` : ''}`]] : []),
+    ...(budget.status === 'rejected' && budget.rejectionReason ? [['Reason for rejection', budget.rejectionReason]] : []),
+  ]);
+
+  const rows = (budget.allocations || []).filter((a) => !a.program);
+  const allocatedTotal = rows.reduce((s, a) => s + (a.amount || 0), 0);
+  const share = (n) => (budget.totalBudget ? `${((n / budget.totalBudget) * 100).toFixed(1)}%` : '-');
+  sectionHeading(doc, 'Allocation by category');
+  drawTable(doc, [
+    { header: '#', width: 0.05, value: (r) => r.n },
+    { header: 'Category', width: 0.27, value: (r) => r.category },
+    { header: 'Description', width: 0.35, value: (r) => r.description },
+    { header: 'Amount', width: 0.2, align: 'right', value: (r) => r.amount },
+    { header: 'Share', width: 0.13, align: 'right', value: (r) => r.share },
+  ], [
+    ...rows.map((a, i) => ({
+      n: i + 1, category: label(a.category), description: a.description || '', amount: pdfPHP(a.amount), share: share(a.amount),
+    })),
+    ...(budget.totalBudget - allocatedTotal > 0.005
+      ? [{ n: '', category: 'Unallocated', description: '', amount: pdfPHP(budget.totalBudget - allocatedTotal), share: share(budget.totalBudget - allocatedTotal) }]
+      : []),
+    { __bold: true, n: '', category: 'TOTAL', description: '', amount: pdfPHP(budget.totalBudget), share: budget.totalBudget ? '100.0%' : '-' },
+  ], { emptyText: 'No category allocations.' });
+
+  if (budget.notes) {
+    sectionHeading(doc, 'Notes');
+    doc.font('Helvetica').fontSize(9).text(budget.notes.replace(/[^\x20-\x7e\n]/g, '?'));
+  }
+
+  signatureBlock(doc, signers);
+  finishPdf(doc);
 });

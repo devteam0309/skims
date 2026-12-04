@@ -18,6 +18,8 @@ const { storageRefOf } = require('../models/schemas/attachment');
 const { municipalBudgetAvailability, peso } = require('../utils/budgetTotals');
 const { withTransaction, sessionOpts, httpError } = require('../utils/transaction');
 const { sendQuietly } = require('../utils/mail');
+const { parseFiscalYear, yearRange, yearOf } = require('../utils/fiscalYear');
+const { notifyCreatorAndChair } = require('../services/notificationService');
 
 const MAX_LIMIT = 100;
 const { pickCreatable, pickWritable, toMutation } = require('../utils/writeFields');
@@ -60,6 +62,23 @@ const budgetLinkProblem = (budget, expense) => {
       : 'A municipality-level expense can only be charged to the municipal budget';
   }
   if (budget.status !== 'approved') return 'Expenses can only be charged to an approved budget';
+  return null;
+};
+
+/**
+ * An expense is charged to the budget of the fiscal year it happened in (December 2026 panel round).
+ * The panel asked that last year's budget stop being offered once a new year is in use; the form now
+ * offers only the transaction year's budgets and programmes, and this is the same rule on the server.
+ */
+const fiscalYearProblem = (transactionDate, { budget, program } = {}) => {
+  const year = yearOf(transactionDate);
+  if (!year) return null;
+  if (budget && budget.fiscalYear && budget.fiscalYear !== year) {
+    return `This expense is dated ${year}, but the budget is for fiscal year ${budget.fiscalYear}. Charge it to the ${year} budget.`;
+  }
+  if (program && program.fiscalYear && program.fiscalYear !== year) {
+    return `This expense is dated ${year}, but the program belongs to fiscal year ${program.fiscalYear}.`;
+  }
   return null;
 };
 
@@ -111,6 +130,10 @@ exports.getExpenses = asyncHandler(async (req, res) => {
     filter.transactionDate = {};
     if (startDate) filter.transactionDate.$gte = new Date(startDate);
     if (endDate) filter.transactionDate.$lte = new Date(endDate);
+  } else {
+    // An expense's fiscal year is the year of its transaction (utils/fiscalYear.js).
+    const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+    if (fiscalYear) filter.transactionDate = yearRange(fiscalYear);
   }
   // Municipality and barangay both come from the account; a supplied barangay can only narrow.
   applyReadScope(filter, req.user, { ...EXPENSE_SCOPE, requestedBarangay: req.query.barangay });
@@ -179,8 +202,10 @@ exports.createExpense = asyncHandler(async (req, res) => {
    * expense to another municipality's programme and, through it, to another municipality's budget.
    */
   if (expenseData.program) {
-    const linked = await Program.findOne({ _id: expenseData.program, deletedAt: null }).select('municipality barangay');
+    const linked = await Program.findOne({ _id: expenseData.program, deletedAt: null }).select('municipality barangay fiscalYear');
     if (!linked) return errorResponse(res, 404, 'Program not found');
+    const yearProblem = fiscalYearProblem(expenseData.transactionDate, { program: linked });
+    if (yearProblem) return errorResponse(res, 400, yearProblem);
     if (writeScopeViolation(linked, req.user)) {
       return errorResponse(res, 403, 'That program belongs to another municipality or barangay');
     }
@@ -199,6 +224,8 @@ exports.createExpense = asyncHandler(async (req, res) => {
     if (!budget) return errorResponse(res, 404, 'Budget not found');
     const linkProblem = budgetLinkProblem(budget, expenseData);
     if (linkProblem) return errorResponse(res, 400, linkProblem);
+    const yearProblem = fiscalYearProblem(expenseData.transactionDate, { budget });
+    if (yearProblem) return errorResponse(res, 400, yearProblem);
 
     const ceiling = await spendingCeiling(budget);
     const left = ceiling - (budget.disbursedAmount || 0);
@@ -313,6 +340,16 @@ exports.updateExpense = asyncHandler(async (req, res) => {
   const { set, unset } = pickWritable(Expense, req.body, ALLOWED_UPDATE_FIELDS);
   // Form submits a flat `vendorName` field (FormData); map it onto the nested vendor object
   if (req.body.vendorName) set.vendor = { ...(set.vendor || {}), name: req.body.vendorName };
+
+  // A new transaction date must still fall in the fiscal year of the budget and programme it names.
+  if (set.transactionDate) {
+    const [budget, program] = await Promise.all([
+      expense.budget ? Budget.findById(expense.budget).select('fiscalYear') : null,
+      expense.program ? Program.findById(expense.program).select('fiscalYear') : null,
+    ]);
+    const yearProblem = fiscalYearProblem(set.transactionDate, { budget, program });
+    if (yearProblem) return errorResponse(res, 400, yearProblem);
+  }
 
   // A higher amount must still fit the budget it is charged to.
   if (set.amount !== undefined && expense.budget) {
@@ -575,8 +612,8 @@ exports.reverseExpense = asyncHandler(async (req, res) => {
     newValues: { status: 'returned', returnReason: reason },
     details: { refunded: expense.amount, reason },
   });
-  await Notification.create({
-    recipient: reversed.createdBy, type: 'approval_rejected', title: 'Expense Approval Reversed',
+  await notifyCreatorAndChair(reversed, {
+    type: 'approval_rejected', title: 'Expense Approval Reversed',
     message: `The approval of "${reversed.title}" (${reversed.referenceNumber}) was reversed and the amount returned to the budget: ${reason}`,
     link: '/expenses', priority: 'high',
   });
@@ -648,18 +685,16 @@ const decide = (decision) => asyncHandler(async (req, res) => {
     details: { reason, ...(decision === 'rejected' ? { rejectionReason: reason } : {}) },
   });
 
+  // To whoever recorded it and to the barangay's chairperson, with the reason in the message.
+  await notifyCreatorAndChair(decided, {
+    type: 'approval_rejected',
+    title: decision === 'returned' ? 'Expense Returned for Correction' : 'Expense Rejected',
+    message: `Expense "${decided.title}" (${decided.referenceNumber}) was ${decision}: ${reason}`,
+    link: '/expenses',
+    priority: 'high',
+  });
   const creator = await User.findById(decided.createdBy).select('email firstName');
-  if (creator) {
-    await Notification.create({
-      recipient: creator._id,
-      type: 'approval_rejected',
-      title: decision === 'returned' ? 'Expense Returned for Correction' : 'Expense Rejected',
-      message: `Expense "${decided.title}" (${decided.referenceNumber}) was ${decision}: ${reason}`,
-      link: '/expenses',
-      priority: 'high',
-    });
-    sendQuietly(decision === 'returned' ? 'sendExpenseReturned' : 'sendExpenseRejected', creator, decided);
-  }
+  if (creator) sendQuietly(decision === 'returned' ? 'sendExpenseReturned' : 'sendExpenseRejected', creator, decided);
 
   successResponse(res, 200, decision === 'returned' ? 'Expense returned' : 'Expense rejected', decided);
 });
@@ -809,6 +844,8 @@ exports.getExpenseSummary = asyncHandler(async (req, res) => {
   applyReadScope(filter, req.user, { ...EXPENSE_SCOPE, requestedBarangay: req.query.barangay });
 
   if (req.query.program) filter.program = objectIdOf(req.query.program) || { $in: [] };
+  const fiscalYear = parseFiscalYear(req.query.fiscalYear);
+  if (fiscalYear) filter.transactionDate = yearRange(fiscalYear);
 
   const [byType, monthly, total] = await Promise.all([
     Expense.aggregate([

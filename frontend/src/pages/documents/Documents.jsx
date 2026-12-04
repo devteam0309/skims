@@ -9,6 +9,9 @@ import { documentService } from '../../services/documentService';
 import DataTable from '../../components/shared/DataTable';
 import Modal from '../../components/shared/Modal';
 import SearchInput from '../../components/shared/SearchInput';
+import FiscalYearSelect from '../../components/shared/FiscalYearSelect';
+import useFiscalYearStore from '../../store/fiscalYearStore';
+import { fiscalYearParam, fiscalYearOptions, currentFiscalYear } from '../../utils/fiscalYear';
 import SelectAllCheckbox from '../../components/shared/SelectAllCheckbox';
 import { Field, RequiredNote, control } from '../../components/shared/FormField';
 import { formatDate, formatFileSize } from '../../utils/formatters';
@@ -35,7 +38,8 @@ const FILE_ICONS = {
 const ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.gif';
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 
-const emptyUploadForm = () => ({ title: '', description: '', category: '', isPublic: false });
+// Filed under a fiscal year (December 2026): this year unless the uploader says otherwise.
+const emptyUploadForm = () => ({ title: '', description: '', category: '', isPublic: false, fiscalYear: String(currentFiscalYear()) });
 
 export default function Documents() {
   const queryClient = useQueryClient();
@@ -77,9 +81,10 @@ export default function Documents() {
 
   useEffect(() => { setSelectedIds(new Set()); }, [filters]);
 
+  const fiscalYear = useFiscalYearStore((s) => s.fiscalYear);
   const { data, isLoading } = useQuery({
-    queryKey: ['documents', filters],
-    queryFn: () => documentService.getAll(filters).then((r) => r.data),
+    queryKey: ['documents', filters, fiscalYear],
+    queryFn: () => documentService.getAll({ ...filters, ...fiscalYearParam(fiscalYear) }).then((r) => r.data),
   });
 
   const { data: binData, isLoading: binLoading } = useQuery({
@@ -364,13 +369,20 @@ export default function Documents() {
       header: 'Actions',
       render: (id, row) => (
         <div className="flex items-center gap-1">
-          {/* These carried a `title` tooltip but no accessible name, so each announced as a bare
-              "button" — seven identical ones per row. */}
-          {/((pdf)|(image\/))/i.test(row.fileType || '') && (
-            <IconButton onClick={() => setPreviewTarget(row)} label={`Preview ${row.title}`} hover="hover:text-navy-700 dark:hover:text-navy-300">
-              <Eye size={14} aria-hidden="true" />
-            </IconButton>
-          )}
+          {/*
+            * Preview comes first and is labelled, on every document (December 2026 panel round:
+            * "preview before download"). It was a small unlabelled eye shown for PDFs and images
+            * only; Word and Excel files now open in the app as well, and any other kind says so
+            * inside the preview, with its Download button.
+            */}
+          <button
+            type="button"
+            onClick={() => setPreviewTarget(row)}
+            aria-label={`Preview ${row.title}`}
+            className="mr-1 flex items-center gap-1 rounded-lg bg-navy-50 px-2 py-1 text-xs font-medium text-navy-700 hover:bg-navy-100 dark:bg-navy-500/15 dark:text-navy-200"
+          >
+            <Eye size={12} aria-hidden="true" />Preview
+          </button>
           <IconButton onClick={() => handleDownload(row)} label={`Download ${row.title}`} hover="hover:text-navy-700 dark:hover:text-navy-300">
             <Download size={14} aria-hidden="true" />
           </IconButton>
@@ -471,6 +483,8 @@ export default function Documents() {
             // kept you on page 5 of a shorter result set, which usually renders as empty.
             onSearch={(search) => setFilters((f) => ({ ...f, search, page: 1 }))}
           />
+
+          <FiscalYearSelect id="document-fiscal-year" onChange={() => setFilters((f) => ({ ...f, page: 1 }))} />
 
           <div className="w-52">
             <label htmlFor="filter-category" className="sr-only">Filter by category</label>
@@ -709,6 +723,16 @@ export default function Documents() {
               rows={2}
               className={`${control} resize-y`}
             />
+          </Field>
+
+          <Field id="doc-fiscal-year" label="Fiscal Year" hint="The year this document belongs to; the fiscal-year filter finds it there.">
+            <select
+              value={uploadForm.fiscalYear}
+              onChange={(e) => setUploadForm({ ...uploadForm, fiscalYear: e.target.value })}
+              className={control}
+            >
+              {fiscalYearOptions().map((y) => <option key={y} value={String(y)}>FY {y}</option>)}
+            </select>
           </Field>
 
           <Field id="doc-category" label="Category" required>

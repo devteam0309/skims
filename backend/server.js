@@ -5,6 +5,7 @@ const logger = require('./src/utils/logger');
 const cron = require('node-cron');
 const notificationService = require('./src/services/notificationService');
 const emailService = require('./src/services/emailService');
+const { completeDuePrograms } = require('./src/utils/programLifecycle');
 
 connectDB();
 emailService.logConfig();
@@ -18,6 +19,14 @@ cron.schedule('0 */6 * * *', async () => {
   logger.info('Running compliance check...');
   await notificationService.checkComplianceAlerts();
 });
+
+/*
+ * Programmes whose implementation day is over complete themselves (December 2026 panel round).
+ * Just after midnight in the Philippines, whatever zone the server runs in, and once at start-up.
+ * The programme lists and dashboard also sweep before answering, so nothing waits for this.
+ */
+cron.schedule('5 0 * * *', () => completeDuePrograms(), { timezone: 'Asia/Manila' });
+setTimeout(() => completeDuePrograms(), 15000);
 
 const PORT = process.env.PORT || 5000;
 const server = app.listen(PORT, () => {

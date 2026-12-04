@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { Eye, Download, Paperclip, X, FileText, Image as ImageIcon } from 'lucide-react';
+import { Eye, Download, Paperclip, X, FileText, Image as ImageIcon, Trash2 } from 'lucide-react';
 import ComboInput from './ComboInput';
 import { formatDate, formatFileSize } from '../../utils/formatters';
 
@@ -14,7 +14,7 @@ const prettify = (v) => (v ? String(v).replace(/_/g, ' ').replace(/\b\w/g, (c) =
  * Reviewers asked to inspect receipts and ids BEFORE deciding, inside the screen they decide on —
  * so every row offers Preview (in-app, through the authorised route) as well as Download.
  */
-export function AttachmentList({ attachments = [], onPreview, onDownload, emptyText = 'No supporting documents attached.' }) {
+export function AttachmentList({ attachments = [], onPreview, onDownload, onRemove, emptyText = 'No supporting documents attached.' }) {
   if (!attachments.length) {
     return (
       <p className="rounded-lg border border-dashed border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300">
@@ -55,6 +55,16 @@ export function AttachmentList({ attachments = [], onPreview, onDownload, emptyT
                 className="flex items-center gap-1 rounded-lg bg-gray-100 px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-200"
               >
                 <Download size={12} aria-hidden="true" />Download
+              </button>
+            )}
+            {onRemove && (
+              <button
+                type="button"
+                onClick={() => onRemove(a)}
+                aria-label={`Remove ${name}`}
+                className="flex items-center gap-1 rounded-lg bg-red-50 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:bg-red-500/15 dark:text-red-300"
+              >
+                <Trash2 size={12} aria-hidden="true" />Remove
               </button>
             )}
           </li>

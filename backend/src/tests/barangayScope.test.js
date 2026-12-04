@@ -13,7 +13,7 @@
 const request = require('supertest');
 const app = require('../app');
 const { connect, disconnect, clearDB } = require('./setup');
-const { createUser, createBarangay, createProgram, authHeader } = require('./helpers');
+const { createUser, createBarangay, createProgram, fundPrograms, authHeader } = require('./helpers');
 const YouthMember = require('../models/YouthMember');
 const Expense = require('../models/Expense');
 const Document = require('../models/Document');
@@ -183,7 +183,9 @@ describe('Programs — barangay scope', () => {
   });
 
   it('targets a new programme at the officer own barangay', async () => {
-    const { mine, token } = await twoBarangayTown();
+    const { mine, token, municipalityId } = await twoBarangayTown();
+    // Funded from the barangay's own FY 2026 allocation, as every programme must be since Dec 2026.
+    await fundPrograms(municipalityId, { barangay: mine._id, categories: ['environment'] });
     const res = await request(app)
       .post('/api/programs')
       .set(authHeader(token))

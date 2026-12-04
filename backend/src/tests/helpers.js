@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Municipality = require('../models/Municipality');
 const Budget = require('../models/Budget');
@@ -50,6 +51,41 @@ const createBudget = async (municipalityId, createdBy, overrides = {}) => {
     approvedAt: new Date(),
     createdBy,
     ...overrides,
+  });
+};
+
+/**
+ * An approved budget that programmes can be created against (December 2026 panel round): a
+ * programme must be funded from its fiscal year's approved budget, in a category that budget
+ * allocates to. Idempotent for one (municipality, barangay, fiscal year) — later calls add any
+ * category not yet allocated — so a suite can call it before every programme it creates.
+ */
+const fundPrograms = async (municipalityId, {
+  barangay = null, fiscalYear = 2026, categories = ['education'], amount = 500000, createdBy = null,
+} = {}) => {
+  const existing = await Budget.findOne({ municipality: municipalityId, barangay, fiscalYear, deletedAt: null });
+  if (existing) {
+    const have = new Set(existing.allocations.map((a) => a.category));
+    const missing = categories.filter((c) => !have.has(c));
+    if (missing.length) {
+      missing.forEach((c) => existing.allocations.push({ category: c, amount: 1 }));
+      await existing.save();
+    }
+    return existing;
+  }
+  const owner = createdBy || new mongoose.Types.ObjectId();
+  return Budget.create({
+    title: `FY ${fiscalYear} budget`,
+    fiscalYear,
+    municipality: municipalityId,
+    barangay,
+    totalBudget: amount,
+    approvedAmount: amount,
+    status: 'approved',
+    approvedBy: owner,
+    approvedAt: new Date(),
+    createdBy: owner,
+    allocations: categories.map((category) => ({ category, amount: Math.floor(amount / categories.length) })),
   });
 };
 
@@ -150,6 +186,6 @@ const createExpenseRecord = async (overrides = {}) => {
 };
 
 module.exports = {
-  createUser, createMunicipality, createBarangay, createBudget, createProgram, authHeader,
+  createUser, createMunicipality, createBarangay, createBudget, createProgram, fundPrograms, authHeader,
   PDF, registerApplicant, withReceipts, multipart, createExpenseRecord,
 };

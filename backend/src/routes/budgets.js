@@ -8,6 +8,7 @@ const {
   getBudgets, getBudget, createBudget, updateBudget,
   submitBudget, approveBudget, rejectBudget, reopenBudget, deleteBudget, getBudgetSummary,
   getDeletedBudgets, restoreBudget, permanentlyDeleteBudget, getBarangayPerformance,
+  getBudgetBreakdown, getBudgetProposal,
 } = require('../controllers/budgetController');
 
 const budgetValidation = validate([
@@ -26,6 +27,10 @@ router.get('/barangay-performance', authorize(...FINANCE_MONITORS), getBarangayP
 router.get('/recycle-bin', authorize(...FINANCE_EDITORS), getDeletedBudgets);
 router.get('/', getBudgets);
 router.get('/:id', idParam, getBudget);
+// The budget's own page and its printable proposal — readable by anyone who may read the budget,
+// the SK Chairperson included (December 2026 panel round).
+router.get('/:id/breakdown', idParam, getBudgetBreakdown);
+router.get('/:id/proposal', idParam, getBudgetProposal);
 router.post('/', authorize(...FINANCE_EDITORS), budgetValidation, createBudget);
 router.put('/:id', authorize(...FINANCE_EDITORS), idParam, updateBudget);
 router.patch('/:id/submit', authorize(...FINANCE_EDITORS), idParam, submitBudget);

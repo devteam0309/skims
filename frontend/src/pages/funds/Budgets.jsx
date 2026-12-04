@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Banknote, TrendingUp, TrendingDown, RotateCcw, Trash2, Pencil, Landmark, Layers } from 'lucide-react';
+import { Plus, Banknote, TrendingUp, TrendingDown, RotateCcw, Trash2, Pencil, Landmark, Layers, Eye } from 'lucide-react';
 import { budgetService } from '../../services/budgetService';
 import { municipalityService } from '../../services/documentService';
 import RecycleBinTable from '../../components/shared/RecycleBinTable';
@@ -9,8 +9,12 @@ import DataTable from '../../components/shared/DataTable';
 import StatusBadge from '../../components/shared/StatusBadge';
 import Modal from '../../components/shared/Modal';
 import SearchInput from '../../components/shared/SearchInput';
+import FiscalYearSelect from '../../components/shared/FiscalYearSelect';
+import BudgetDetail from '../../components/finance/BudgetDetail';
+import useFiscalYearStore from '../../store/fiscalYearStore';
+import { fiscalYearParam, currentFiscalYear } from '../../utils/fiscalYear';
 import { Field, RequiredNote, control } from '../../components/shared/FormField';
-import { formatCurrency } from '../../utils/formatters';
+import { formatCurrency, formatDate } from '../../utils/formatters';
 import { toast } from '../../components/ui/toaster';
 import useAuthStore from '../../store/authStore';
 import { confirm } from '../../utils/confirm';
@@ -37,7 +41,9 @@ const emptyForm = () => ({
 });
 
 const CROSS_MUNICIPALITY_WRITERS = ['super_admin', 'provincial_admin'];
-const FIRST_FILTERS = { page: 1, limit: 10, search: '', barangay: '', level: '' };
+// The province-wide readers, who can also narrow the list to one municipality.
+const CROSS_MUNICIPALITY_READERS = ['super_admin', 'provincial_admin', 'dilg_representative'];
+const FIRST_FILTERS = { page: 1, limit: 10, search: '', barangay: '', level: '', municipality: '' };
 
 const emptyAllocation = () => ({ category: '', amount: '', description: '' });
 
@@ -162,6 +168,13 @@ function AllocationsEditor({ allocations, totalBudget, onChange }) {
 export default function Budgets() {
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
+  // `/budgets/:id` opens that budget's own page over the list — the address a programme links to.
+  const { id: openId } = useParams();
+  const navigate = useNavigate();
+  const [viewId, setViewId] = useState(null);
+  const detailId = viewId || openId || null;
+  const closeDetail = () => { setViewId(null); if (openId) navigate('/budgets', { replace: true }); };
+  const fiscalYear = useFiscalYearStore((s) => s.fiscalYear);
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState(null);
   const [filters, setFilters] = useState(FIRST_FILTERS);
@@ -171,17 +184,22 @@ export default function Budgets() {
 
   const isBound = BARANGAY_BOUND_ROLES.includes(user?.role) && Boolean(user?.barangay);
   const isCrossWriter = CROSS_MUNICIPALITY_WRITERS.includes(user?.role);
+  const isCrossReader = CROSS_MUNICIPALITY_READERS.includes(user?.role);
   const ownMunicipality = user?.municipality?._id || user?.municipality;
 
   const { data, isLoading } = useQuery({
-    queryKey: ['budgets', filters],
-    queryFn: () => budgetService.getAll(filters).then((r) => r.data),
+    queryKey: ['budgets', filters, fiscalYear],
+    queryFn: () => budgetService.getAll({ ...filters, ...fiscalYearParam(fiscalYear) }).then((r) => r.data),
     enabled: !showBin,
   });
 
   const { data: summary } = useQuery({
-    queryKey: ['budget-summary', filters.barangay],
-    queryFn: () => budgetService.getSummary(filters.barangay ? { barangay: filters.barangay } : undefined).then((r) => r.data.data),
+    queryKey: ['budget-summary', filters.barangay, filters.municipality, fiscalYear],
+    queryFn: () => budgetService.getSummary({
+      ...(filters.barangay ? { barangay: filters.barangay } : {}),
+      ...(filters.municipality ? { municipalityId: filters.municipality } : {}),
+      ...fiscalYearParam(fiscalYear),
+    }).then((r) => r.data.data),
   });
 
   const { data: binData, isLoading: binLoading } = useQuery({
@@ -190,11 +208,12 @@ export default function Budgets() {
     enabled: showBin && FINANCE_EDITORS.includes(user?.role),
   });
 
-  // The province-wide writers pick the municipality a new budget belongs to.
+  // The province-wide writers pick the municipality a new budget belongs to; the province-wide
+  // readers filter by one — tracking the budget by municipality, as the panel asked.
   const { data: municipalities = [] } = useQuery({
     queryKey: ['municipalities'],
     queryFn: () => municipalityService.getAll().then((r) => r.data.data),
-    enabled: isCrossWriter,
+    enabled: isCrossReader,
   });
 
   /*
@@ -268,11 +287,18 @@ export default function Budgets() {
 
   const reopenMutation = useMutation({
     mutationFn: (id) => budgetService.reopen(id),
-    onSuccess: () => { toast.success('Budget reopened for revision'); queryClient.invalidateQueries(['budgets']); },
+    // refreshAll, not invalidateQueries(['budgets']): in TanStack v5 the array form is read as
+    // filters and refetches every query on the page at once (utils/queryRefresh.js).
+    onSuccess: () => { toast.success('Budget reopened for revision'); invalidate(); },
     onError: (e) => toast.error(e.message),
   });
 
-  const openCreate = () => { setEditing(null); setForm(emptyForm()); setShowModal(true); };
+  // A new budget starts on the fiscal year being looked at (or this year when looking at all).
+  const openCreate = () => {
+    setEditing(null);
+    setForm({ ...emptyForm(), fiscalYear: Number(fiscalYear) || currentFiscalYear() });
+    setShowModal(true);
+  };
 
   const openEdit = (row) => {
     const all = row.allocations || [];
@@ -344,7 +370,7 @@ export default function Budgets() {
 
   const handleSubmitBudget = async (id) => {
     const result = await confirm.submit({ title: 'Submit Budget for Approval?', text: 'The budget will be sent for review and approval.' });
-    if (result.isConfirmed) budgetService.submit(id).then(() => { toast.success('Submitted'); queryClient.invalidateQueries(['budgets']); }).catch((e) => toast.error(e.message));
+    if (result.isConfirmed) budgetService.submit(id).then(() => { toast.success('Submitted'); invalidate(); }).catch((e) => toast.error(e.message));
   };
 
   const handleApproveBudget = async (id) => {
@@ -363,12 +389,20 @@ export default function Budgets() {
   };
 
   const handleDeleteBudget = async (row) => {
+    // Shown, then explained, rather than hidden: the panel looked for Delete and found nothing.
+    if (row.status === 'approved') {
+      return confirm.notice({
+        title: 'An approved budget cannot be deleted',
+        text: `${row.title} is approved, so programmes and expenses are charged against it and its record is the audit trail of that money.`,
+      });
+    }
     const result = await confirm.archive({
       title: 'Move to the recycle bin?',
       text: `${row.title} leaves the list. It can be restored from the recycle bin.`,
       confirmText: 'Move to recycle bin',
     });
     if (result.isConfirmed) deleteMutation.mutate(row._id);
+    return undefined;
   };
 
   const handleReopenBudget = async (id) => {
@@ -383,13 +417,13 @@ export default function Budgets() {
   const columns = [
     {
       key: 'title', header: 'Budget Title', render: (v, row) => (
-        <div>
-          <p className="font-medium text-gray-900 dark:text-white">{v}</p>
+        <button type="button" onClick={() => setViewId(row._id)} className="text-left" aria-label={`Open budget ${v}`}>
+          <p className="font-medium text-navy-800 hover:underline dark:text-navy-200">{v}</p>
           <p className="text-xs text-gray-400 dark:text-gray-500">
             FY {row.fiscalYear}
             {row.allocations?.length > 0 && ` · ${row.allocations.length} allocation${row.allocations.length > 1 ? 's' : ''}`}
           </p>
-        </div>
+        </button>
       )
     },
     {
@@ -437,10 +471,35 @@ export default function Budgets() {
         ? <span className="font-medium text-red-600 dark:text-red-400">{formatCurrency(v)}</span>
         : formatCurrency(v)),
     },
-    { key: 'status', header: 'Status', render: (v) => <StatusBadge status={v} /> },
+    {
+      key: 'submittedAt',
+      header: 'Date Submitted',
+      render: (v, row) => (v
+        ? formatDate(v)
+        : <span className="meta-text">{row.status === 'draft' ? 'Not yet' : 'Not recorded'}</span>),
+    },
+    {
+      key: 'status',
+      header: 'Status',
+      // A rejected budget carries its reason with it, as expenses already did.
+      render: (v, row) => (
+        <div>
+          <StatusBadge status={v} />
+          {v === 'rejected' && row.rejectionReason && <p className="meta-text mt-1 max-w-[16rem] whitespace-normal">{row.rejectionReason}</p>}
+        </div>
+      ),
+    },
     {
       key: '_id', header: 'Actions', render: (id, row) => (
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setViewId(id)}
+            aria-label={`View ${row.title}`}
+            className="flex items-center gap-1 rounded-lg bg-navy-50 px-2 py-1 text-xs font-medium text-navy-800 transition-colors hover:bg-navy-100 dark:bg-navy-500/20 dark:text-navy-200"
+          >
+            <Eye size={11} aria-hidden="true" />View
+          </button>
           {['draft', 'rejected'].includes(row.status) && canCreate && (
             <button
               type="button"
@@ -483,15 +542,15 @@ export default function Budgets() {
               </button>
             </>
           )}
-          {row.status !== 'approved' && canCreate && (
+          {canCreate && (
             <button
               type="button"
               onClick={() => handleDeleteBudget(row)}
               disabled={deleteMutation.isPending}
               aria-label={`Delete ${row.title}`}
-              className="rounded-lg p-1 text-gray-400 transition-colors hover:text-red-600 disabled:opacity-60"
+              className="flex items-center gap-1 rounded-lg bg-red-50 px-2 py-1 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-60 dark:bg-red-500/15 dark:text-red-300"
             >
-              <Trash2 size={13} aria-hidden="true" />
+              <Trash2 size={11} aria-hidden="true" />Delete
             </button>
           )}
           {row.status === 'rejected' && canCreate && (
@@ -609,6 +668,21 @@ export default function Budgets() {
           value={filters.search}
           onSearch={(search) => setFilters((f) => ({ ...f, search, page: 1 }))}
         />
+        <FiscalYearSelect id="budget-fiscal-year" onChange={() => setFilters((f) => ({ ...f, page: 1 }))} />
+        {isCrossReader && (
+          <div>
+            <label htmlFor="budget-municipality-filter" className="sr-only">Filter by municipality</label>
+            <select
+              id="budget-municipality-filter"
+              value={filters.municipality}
+              onChange={(e) => setFilters({ ...filters, municipality: e.target.value, barangay: '', page: 1 })}
+              className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-700 outline-none focus:border-navy-700 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
+            >
+              <option value="">All municipalities</option>
+              {municipalities.map((m) => <option key={m._id} value={m._id}>{m.name}</option>)}
+            </select>
+          </div>
+        )}
         {!isBound && (
           <>
             <div>
@@ -648,10 +722,10 @@ export default function Budgets() {
         loading={isLoading}
         pagination={data?.meta}
         onPageChange={(p) => setFilters({ ...filters, page: p })}
-        emptyMessage={filters.search || filters.barangay || filters.level
+        emptyMessage={filters.search || filters.barangay || filters.level || filters.municipality
           ? 'No budgets match these filters'
           : (isBound ? 'Your barangay has no budget allocation yet' : 'No budgets yet')}
-        emptyAction={filters.search || filters.barangay || filters.level ? (
+        emptyAction={filters.search || filters.barangay || filters.level || filters.municipality ? (
           <button
             type="button"
             onClick={() => setFilters(FIRST_FILTERS)}
@@ -663,6 +737,8 @@ export default function Budgets() {
       />
       </>
       )}
+
+      <BudgetDetail budgetId={detailId} onClose={closeDetail} />
 
       <Modal isOpen={showModal} onClose={closeModal} title={editing ? 'Edit Budget' : 'Create New Budget'} size="lg"
         footer={
